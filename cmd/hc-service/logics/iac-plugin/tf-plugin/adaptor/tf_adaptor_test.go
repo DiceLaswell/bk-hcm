@@ -668,7 +668,7 @@ func TestTFPluginAdaptor_NewAdaptorPoolClosedAndSecretRedaction(t *testing.T) {
 		Config:            props,
 	})
 	require.Error(t, acquireErr)
-	assert.Equal(t, errf.Aborted, errf.Error(acquireErr).Code)
+	assert.Equal(t, errf.IaCPluginPoolNotExecuted, errf.Error(acquireErr).Code)
 	assert.NotContains(t, acquireErr.Error(), secretMarker)
 
 	// 再触发一次 RPC 通信失败，断言日志与错误中均不包含敏感凭证特征串

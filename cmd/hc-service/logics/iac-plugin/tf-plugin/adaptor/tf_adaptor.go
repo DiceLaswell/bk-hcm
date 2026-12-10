@@ -66,6 +66,11 @@ func NewTFPluginAdaptor(kt *kit.Kit, p *pool.PluginPool, schema *coreplugin.Plug
 		// 日志与错误消息仅记录插件名、实例 ID 与底层错误，绝不打印明文 properties。
 		logs.Errorf("acquire plugin %s process lease for instance %s failed, err: %v, rid: %s",
 			schema.Plugin.Name, acquireReq.ProviderInsID, err, kt.Rid)
+		if pool.IsNotExecuted(err) {
+			return nil, errf.Newf(errf.IaCPluginPoolNotExecuted,
+				"acquire plugin %s process lease for instance %s failed: %v",
+				schema.Plugin.Name, acquireReq.ProviderInsID, err)
+		}
 		return nil, errf.Newf(errf.Aborted,
 			"acquire plugin %s process lease for instance %s failed: %v",
 			schema.Plugin.Name, acquireReq.ProviderInsID, err)

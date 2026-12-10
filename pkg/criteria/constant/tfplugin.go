@@ -77,3 +77,37 @@ const (
 	// TFPluginPoolCloseTimeout 关闭进程池的最长等待时间
 	TFPluginPoolCloseTimeout = 20 * time.Second
 )
+
+// TF 插件进程池副本快照与上报常量
+const (
+	// TFPluginPoolSnapshotKeyPrefix 各副本进程池快照在 etcd 中的路径前缀
+	TFPluginPoolSnapshotKeyPrefix = "/hcm/iac-plugin/pool-snapshot/"
+	// TFPluginPoolSnapshotLeaseTTL 快照在 etcd 中的租约秒数
+	TFPluginPoolSnapshotLeaseTTL = 10
+	// TFPluginPoolSnapshotReportInterval 周期性刷新并上报快照的间隔
+	TFPluginPoolSnapshotReportInterval = time.Second
+	// TFPluginPoolSnapshotRequestTimeout 快照上报单次 etcd 请求超时时间
+	TFPluginPoolSnapshotRequestTimeout = 3 * time.Second
+	// TFPluginPoolSnapshotReportSuccess 快照上报成功结果标签值
+	TFPluginPoolSnapshotReportSuccess = "success"
+	// TFPluginPoolSnapshotReportFailure 快照上报失败结果标签值
+	TFPluginPoolSnapshotReportFailure = "failure"
+)
+
+// IaC 插件调用方副本路由常量
+const (
+	// IaCPluginReplicaRetryWindow 请求未执行时换副本重试的窗口，从第一次尝试开始计时
+	IaCPluginReplicaRetryWindow = 10 * time.Second
+	// IaCPluginReplicaBackoffMin 一轮副本都未执行时的指数退避初始基准时间
+	IaCPluginReplicaBackoffMin = 50 * time.Millisecond
+	// IaCPluginReplicaBackoffMax 一轮副本都未执行时的指数退避上限时间
+	IaCPluginReplicaBackoffMax = time.Second
+	// IaCPluginReplicaLoadTimeout 全量读取 etcd 快照的超时时间
+	IaCPluginReplicaLoadTimeout = 3 * time.Second
+	// IaCPluginReplicaReloadInterval 监听中断或全量读取失败后，重新读取并重建监听前的等待时间
+	IaCPluginReplicaReloadInterval = time.Second
+	// IaCPluginReplicaInitRetryInterval 路由器初始化 etcd 建连失败后的冷却时间
+	IaCPluginReplicaInitRetryInterval = 5 * time.Second
+	// IaCPluginReplicaOverloadMinRequests 副本总并发达到该阈值且超过集群均值 1.25 倍时，同配置亲和选址视为过载并尝试分流
+	IaCPluginReplicaOverloadMinRequests = 100
+)

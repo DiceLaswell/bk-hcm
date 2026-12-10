@@ -62,6 +62,7 @@ func Run(opt *options.Option) error {
 	}
 
 	hs.svc.SetPluginReady()
+	hs.svc.StartSnapshotReport()
 	hs.svc.StartPluginTasks()
 
 	shutdown.RegisterFirstShutdown(hs.finalizer)
@@ -103,7 +104,7 @@ func (ds *hcService) prepare(opt *options.Option) error {
 
 	ds.sd = sd
 
-	svc, err := service.NewService(sd)
+	svc, err := service.NewService(sd, svcOpt)
 	if err != nil {
 		return fmt.Errorf("initialize service failed, err: %v", err)
 	}
@@ -128,6 +129,7 @@ func (ds *hcService) register() error {
 }
 
 func (ds *hcService) finalizer() {
+	ds.svc.StopSnapshotReport()
 	ds.svc.StopPluginTasks()
 
 	if err := ds.sd.Deregister(); err != nil {

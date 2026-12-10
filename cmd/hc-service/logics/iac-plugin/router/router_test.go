@@ -896,6 +896,47 @@ func TestRouter_TFProviderLocalVersionLockHealthAndGates(t *testing.T) {
 	assert.Equal(t, errf.Aborted, errf.Error(err).Code)
 }
 
+func TestRouter_GetTFConfigKeys(t *testing.T) {
+	_, r, _ := setupTFProviderRouterFixture(t)
+	kt := kit.New()
+
+	baseRes, err := r.GetTFConfigKeys(kt, &proto.TFConfigKeysReq{
+		PluginName:       "tencentcloud",
+		PluginInstanceID: "tc-inst",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, baseRes.ProviderInsKey)
+	require.NotEmpty(t, baseRes.ProviderConfigKey)
+
+	// Resolve 得到的 ProviderInsKey/ProviderConfigKey 与 GetTFConfigKeys 一致
+	routeCtx, err := r.Resolve(kt, proto.CommonInstanceReq{
+		Plugin: "tencentcloud", PluginInstanceID: "tc-inst", TypeName: "tencentcloud_host",
+	}, enumor.IaCPluginOperationExecute)
+	require.NoError(t, err)
+	assert.Equal(t, routeCtx.ProviderInsKey, baseRes.ProviderInsKey)
+	assert.Equal(t, routeCtx.ProviderConfigKey, baseRes.ProviderConfigKey)
+
+	// 仅追加实例未声明的可选字段：insKey 不变，configKey 变化
+	extraRes, err := r.GetTFConfigKeys(kt, &proto.TFConfigKeysReq{
+		PluginName:       "tencentcloud",
+		PluginInstanceID: "tc-inst",
+		ProviderConfig:   map[string]any{"id": "extra-opt"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, baseRes.ProviderInsKey, extraRes.ProviderInsKey)
+	assert.NotEqual(t, baseRes.ProviderConfigKey, extraRes.ProviderConfigKey)
+
+	// 覆盖实例已声明字段：insKey 与 configKey 均变化
+	overrideRes, err := r.GetTFConfigKeys(kt, &proto.TFConfigKeysReq{
+		PluginName:       "tencentcloud",
+		PluginInstanceID: "tc-inst",
+		ProviderConfig:   map[string]any{"region": "ap-shanghai"},
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, baseRes.ProviderInsKey, overrideRes.ProviderInsKey)
+	assert.NotEqual(t, baseRes.ProviderConfigKey, overrideRes.ProviderConfigKey)
+}
+
 func TestRouter_TFProviderSecretRedactionAnd50GoroutinesConcurrent(t *testing.T) {
 	const secretMarker = "SK_TF_SUPER_SECRET_999"
 	logDir := t.TempDir()
@@ -958,7 +999,7 @@ func TestRouter_TFProviderSecretRedactionAnd50GoroutinesConcurrent(t *testing.T)
 		Config:            map[string]any{"a": 1},
 	})
 	require.Error(t, failErr)
-	assert.Equal(t, errf.Aborted, errf.Error(failErr).Code)
+	assert.Equal(t, errf.IaCPluginPoolNotExecuted, errf.Error(failErr).Code)
 	assert.NotContains(t, failErr.Error(), secretMarker)
 
 	logs.CloseLogs()

@@ -80,6 +80,10 @@ func (s *Service) acquireTFAdaptor(kt *kit.Kit, routeCtx *RouteContext,
 	if err != nil {
 		logs.Errorf("get process pool for plugin %s failed, err: %v, rid: %s",
 			routeCtx.Plugin.PluginName, err, kt.Rid)
+		if pool.IsNotExecuted(err) {
+			return nil, errf.Newf(errf.IaCPluginPoolNotExecuted,
+				"get process pool for plugin %s failed: %v", routeCtx.Plugin.PluginName, err)
+		}
 		return nil, errf.Newf(errf.Aborted,
 			"get process pool for plugin %s failed: %v", routeCtx.Plugin.PluginName, err)
 	}
@@ -342,6 +346,66 @@ func (s *Service) getInstanceProperties(kt *kit.Kit, pluginName, instanceID stri
 	}
 
 	return inst.Properties, nil
+}
+
+// GetTFConfigKeys merges and validates provider_config against the plugin instance
+// and returns the routing keys for TF process pool selection.
+func (s *Service) GetTFConfigKeys(kt *kit.Kit,
+	req *proto.TFConfigKeysReq) (*proto.TFConfigKeysResult, error) {
+
+	targetPlugin, err := s.getEnabledTargetPlugin(kt, req.PluginName)
+	if err != nil {
+		return nil, err
+	}
+	if targetPlugin.Protocol != enumor.IaCPluginProtocolTFProvider {
+		return nil, errf.Newf(errf.InvalidParameter,
+			"plugin %s protocol %s does not support tf config keys",
+			req.PluginName, targetPlugin.Protocol)
+	}
+
+	schema, err := s.schemaMgr.GetSchema(kt, coreplugin.PluginInfo{
+		Name:    req.PluginName,
+		Version: targetPlugin.PluginVersion,
+	})
+	if err != nil {
+		logs.Errorf("get active schema for plugin %s@%s failed, err: %v, rid: %s",
+			req.PluginName, targetPlugin.PluginVersion, err, kt.Rid)
+		return nil, err
+	}
+
+	insProps, err := s.getInstanceProperties(kt, req.PluginName, req.PluginInstanceID)
+	if err != nil {
+		return nil, err
+	}
+
+	props := insProps
+	if len(req.ProviderConfig) > 0 {
+		if schema.ConfigSchema == nil || schema.ConfigSchema.Block == nil {
+			logs.Errorf("provider config schema block is nil, plugin: %s@%s, instance_id: %s, rid: %s",
+				req.PluginName, targetPlugin.PluginVersion, req.PluginInstanceID, kt.Rid)
+			return nil, errf.Newf(errf.Aborted, "plugin %s@%s provider config schema block is nil",
+				req.PluginName, targetPlugin.PluginVersion)
+		}
+		props, err = plugininst.MergeAndValidateProviderConfig(
+			schema.ConfigSchema.Block, insProps, req.ProviderConfig)
+		if err != nil {
+			logs.Errorf("merge and validate provider_config failed, err: %v, plugin: %s@%s, instance_id: %s, rid: %s",
+				err, req.PluginName, targetPlugin.PluginVersion, req.PluginInstanceID, kt.Rid)
+			return nil, err
+		}
+	}
+
+	insKey, configKey, err := plugininst.GetProviderConfigKeys(insProps, props)
+	if err != nil {
+		logs.Errorf("compute provider config keys failed, err: %v, plugin: %s@%s, instance_id: %s, rid: %s",
+			err, req.PluginName, targetPlugin.PluginVersion, req.PluginInstanceID, kt.Rid)
+		return nil, err
+	}
+
+	return &proto.TFConfigKeysResult{
+		ProviderInsKey:    insKey,
+		ProviderConfigKey: configKey,
+	}, nil
 }
 
 // GetSchema reads plugin schema from SchemaManager (in-memory SchemaCache + DB) with zero southbound HTTP calls.

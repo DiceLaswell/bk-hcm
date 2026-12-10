@@ -21,9 +21,13 @@ package iacplugin
 
 import (
 	"net/http"
+	"strings"
 
+	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/pool"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
+	"hcm/pkg/criteria/constant"
 	"hcm/pkg/criteria/errf"
+	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/rest"
 )
@@ -90,7 +94,7 @@ func (s *svc) Execute(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Execute(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Execute)
 	if err != nil {
 		logs.Errorf("execute plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -150,7 +154,7 @@ func (s *svc) Plan(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Plan(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Plan)
 	if err != nil {
 		logs.Errorf("plan plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -170,7 +174,7 @@ func (s *svc) Validate(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Validate(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Validate)
 	if err != nil {
 		logs.Errorf("validate config for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -190,7 +194,7 @@ func (s *svc) Import(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Import(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Import)
 	if err != nil {
 		logs.Errorf("import resource for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -210,7 +214,7 @@ func (s *svc) Refresh(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.Refresh(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.Refresh)
 	if err != nil {
 		logs.Errorf("refresh resource for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -230,7 +234,7 @@ func (s *svc) ReadData(cts *rest.Contexts) (any, error) {
 		return nil, errf.NewFromErr(errf.InvalidParameter, err)
 	}
 
-	result, err := s.router.ReadData(cts.Kit, req)
+	result, err := dispatch(s, cts, req, &req.CommonInstanceReq, s.router.ReadData)
 	if err != nil {
 		logs.Errorf("read_data for plugin %s instance %s type %s failed, err: %v, rid: %s",
 			req.Plugin, req.PluginInstanceID, req.TypeName, err, cts.Kit.Rid)
@@ -257,4 +261,60 @@ func (s *svc) List(cts *rest.Contexts) (any, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+// dispatch 统一执行北向路由请求，并在其中收口本地 TF 进程池的协议头处理：
+// 三方 HTTP 插件请求直接透传，不感知进程池协议头。
+func dispatch[Req, Resp any](s *svc, cts *rest.Contexts, req *Req, common *proto.CommonInstanceReq,
+	call func(*kit.Kit, *Req) (*Resp, error)) (*Resp, error) {
+
+	kt := s.kitWithTriggerDrain(cts, common.Plugin)
+
+	result, err := call(kt, req)
+
+	s.setSnapshotToHeader(cts, common, err)
+	return result, err
+}
+
+func (s *svc) kitWithTriggerDrain(cts *rest.Contexts, pluginName string) *kit.Kit {
+	if s.poolRegistry == nil || !s.poolRegistry.HasPlugin(pluginName) {
+		return cts.Kit
+	}
+	if !strings.EqualFold(cts.Request.HeaderParameter(constant.TriggerDrainKey), "true") {
+		return cts.Kit
+	}
+	return cts.Kit.NewSubKitWithCtx(pool.WithTriggerDrain(cts.Kit.Ctx, true))
+}
+
+func (s *svc) setSnapshotToHeader(cts *rest.Contexts, common *proto.CommonInstanceReq, callErr error) {
+	if s.poolRegistry == nil {
+		return
+	}
+
+	notExecuted := callErr != nil && errf.Error(callErr).Code == errf.IaCPluginPoolNotExecuted
+	if !s.poolRegistry.HasPlugin(common.Plugin) && !notExecuted {
+		return
+	}
+
+	var (
+		seq      int64
+		snapshot []byte
+	)
+	if notExecuted {
+		var err error
+		seq, snapshot, err = s.poolRegistry.RefreshSnapshot()
+		if err != nil {
+			logs.Warnf("refresh pool snapshot on not_executed failed, err: %v, plugin: %s, rid: %s",
+				err, common.Plugin, cts.Kit.Rid)
+			seq, snapshot = s.poolRegistry.Snapshot()
+		}
+	} else {
+		seq, snapshot = s.poolRegistry.Snapshot()
+	}
+
+	if len(snapshot) > 0 {
+		cts.SetHeader(constant.PoolSnapshotKey, string(snapshot))
+	}
+	logs.Infof("northbound pool route finished, plugin: %s, instance: %s, snap_seq: %d, rid: %s",
+		common.Plugin, common.PluginInstanceID, seq, cts.Kit.Rid)
 }
