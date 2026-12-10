@@ -34,15 +34,19 @@
 - **THEN** `capabilities` 不包含 `apply`、`plan`、`validate`、`import`、`refresh`，且 `read_data` 为 true
 
 ### Requirement: ConfigureProvider 先 Prepare 再 Configure
-调用方 MUST 只调用 `ConfigureProvider`。执行器尚未缓存 Schema 时，MUST 先调用 `GetProviderSchema` 对应的协议请求并缓存生成的 Schema，再把 Config 交给编解码，然后调用 `PrepareProviderConfig`。Schema 请求失败时 MUST NOT 调用 Prepare 或 Configure。该响应的 Diagnostics 不含 Error 时，执行器 MUST 用 `PreparedConfig` 调用 `ConfigureProvider`。`PrepareProviderConfig` 的响应 MUST NOT 返回给调用方。`TerraformVersion` MUST 填 hc-service 的版本字符串，执行器 MUST NOT 根据该字符串选择不同调用分支。凭证 MUST 只通过 Config 到达插件，执行器 MUST NOT 把凭证写入进程环境变量。
+调用方 MUST 只调用 `ConfigureProvider`。池托管执行器 MUST 使用启动前注入的运行时 Schema：从 `SchemaManager` 按本地二进制实际版本取值，同名、同版本、同哈希的并行进程共享同一个只读对象。Schema 缺失或适配失败 MUST 使该次池进程准备失败，且 MUST NOT 回退至插件 `GetProviderSchema`。非池执行器未缓存 Schema 时 MUST 先调用 `GetProviderSchema` 并缓存；取 Schema 失败 MUST NOT 调用 Prepare 或 Configure。执行器 MUST 将 Config 编码后调用 `PrepareProviderConfig`；仅当 Diagnostics 不含 Error 时，MUST 用 `PreparedConfig` 调用 `ConfigureProvider`。`PrepareProviderConfig` 的响应 MUST NOT 返回给调用方；`TerraformVersion` MUST 填 hc-service 的版本且不用于选择调用分支。凭证 MUST 只通过 Config 到达插件，不写进插件环境变量。
 
 #### Scenario: Prepare 含 Error
-- **WHEN** `PrepareProviderConfig` 的 Diagnostics 含 severity 为 Error
-- **THEN** 执行器不再调用 `ConfigureProvider`，插件侧 `ConfigureProvider` 次数为 0，该次配置失败
+- **WHEN** `PrepareProviderConfig` 返回 Error 诊断
+- **THEN** 不调用插件侧 `ConfigureProvider`，该次配置失败
 
 #### Scenario: 凭证经 Config 到达插件
-- **WHEN** 调用方 Config 的 `secret_id` 为 `ak-test-value`，且 Prepare 与 Configure 都不含 Error
-- **THEN** 插件侧 `ConfigureProvider` 收到的 Config 中 `secret_id` 为 `ak-test-value`，插件环境变量中没有该值
+- **WHEN** Config 含凭证且 Prepare 与 Configure 均成功
+- **THEN** 插件通过 Config 收到凭证，插件环境变量没有该值
+
+#### Scenario: 多进程共用运行时 Schema
+- **WHEN** 池启动同名、同版本且哈希相同的多个进程
+- **THEN** Schema 适配结果只读共享；哈希变化后不复用旧结果，获取或适配失败时不调用插件取 Schema
 
 ### Requirement: Configure 成功之前不调用资源和数据源方法
 在 `ConfigureProvider` 返回且 Diagnostics 不含 Error 之前，执行器 MUST NOT 向插件发出资源方法或数据源方法。这些方法包括校验、升级、读取、计划、应用、导入和数据源读取。`ConfigureProvider` 成功之后，参数合法的资源方法 MUST 可以发往插件。

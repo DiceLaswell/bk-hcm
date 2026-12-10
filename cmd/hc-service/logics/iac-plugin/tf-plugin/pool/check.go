@@ -20,12 +20,13 @@
 package pool
 
 import (
-	"fmt"
 	"slices"
 	"time"
 
 	"hcm/pkg/logs"
 )
+
+const rotationJitterPercent = 15
 
 func (p *PluginPool) checkLoop() {
 	defer p.wg.Done()
@@ -44,16 +45,49 @@ func (p *PluginPool) checkLoop() {
 	}
 }
 
-// checkOnce 一轮巡检：
-//  1. 锁外检查进程是否退出、连接是否可用；
-//  2. 删除已退出的进程（准备中的以"未执行"结束这次准备），关闭连接不可用的 running 进程；
-//  3. 对齐保底进程数并回收超时空闲进程。
+// checkOnce 一轮巡检，锁外检查退出与探活，锁内按顺序执行 5 个巡检任务。
 func (p *PluginPool) checkOnce() {
-	procs := p.processesWithManager()
+	exited, unhealthy := p.probeProcesses()
 
-	var exited, unhealthy []*pluginProcess
-	for _, proc := range procs {
-		if proc.manager.Exited() {
+	p.poolLock.Lock()
+	defer p.poolLock.Unlock()
+
+	if p.closed {
+		return
+	}
+
+	now := p.now()
+	p.cleanExitedLocked(exited)
+	p.closeUnhealthyLocked(unhealthy)
+	p.rotateExpiredLocked(now)
+	p.recycleIdleLocked(now)
+	p.ensureMinUnboundLocked()
+}
+
+func (p *PluginPool) probeProcesses() (exited, unhealthy []*pluginProcess) {
+	var running []*pluginProcess
+	p.poolLock.Lock()
+	if !p.closed {
+		for _, proc := range p.procs {
+			if proc.manager == nil {
+				continue
+			}
+			if proc.exited() {
+				exited = append(exited, proc)
+				continue
+			}
+			if proc.state == stateRunning {
+				running = append(running, proc)
+			}
+		}
+	}
+	p.poolLock.Unlock()
+
+	for _, proc := range running {
+		if p.ctx.Err() != nil {
+			return nil, nil
+		}
+		if proc.exited() {
 			exited = append(exited, proc)
 			continue
 		}
@@ -62,37 +96,22 @@ func (p *PluginPool) checkOnce() {
 			unhealthy = append(unhealthy, proc)
 		}
 	}
-
-	p.poolLock.Lock()
-	defer p.poolLock.Unlock()
-
-	if p.closed {
-		return
-	}
-
-	for _, proc := range exited {
-		if p.procs[proc.id] != proc {
-			continue
-		}
-		logs.Warnf("plugin %s process %d exited in state %s", p.pluginName, proc.id, proc.state)
-		delete(p.procs, proc.id)
-		p.finishPrepareLocked(proc, fmt.Errorf("%w: plugin %s process exited while preparing", ErrPoolBusy,
-			p.pluginName))
-		if proc.state != stateClosing && proc.manager != nil {
-			p.wg.Add(1)
-			go p.retryCloseExited(proc)
-		}
-	}
-	for _, proc := range unhealthy {
-		if p.procs[proc.id] == proc && proc.state == stateRunning {
-			p.closeProcessLocked(proc)
-		}
-	}
-
-	p.reconcileIdleLocked(p.now())
+	return exited, unhealthy
 }
 
-func (p *PluginPool) retryCloseExited(proc *pluginProcess) {
+func (p *PluginPool) cleanExitedLocked(exited []*pluginProcess) {
+	for _, proc := range exited {
+		if p.finishClosedLocked(proc) {
+			logs.Warnf("plugin %s process %d exited in state %s", p.pluginName, proc.id, proc.state)
+			if proc.state != stateClosing && proc.manager != nil {
+				p.wg.Add(1)
+				go p.closeExited(proc)
+			}
+		}
+	}
+}
+
+func (p *PluginPool) closeExited(proc *pluginProcess) {
 	defer p.wg.Done()
 
 	if err := proc.manager.Close(); err != nil {
@@ -100,51 +119,81 @@ func (p *PluginPool) retryCloseExited(proc *pluginProcess) {
 	}
 }
 
-func (p *PluginPool) processesWithManager() []*pluginProcess {
-	p.poolLock.Lock()
-	defer p.poolLock.Unlock()
-
-	if p.closed {
-		return nil
-	}
-
-	procs := make([]*pluginProcess, 0, len(p.procs))
-	for _, proc := range p.procs {
-		if proc.manager != nil {
-			procs = append(procs, proc)
+func (p *PluginPool) closeUnhealthyLocked(unhealthy []*pluginProcess) {
+	for _, proc := range unhealthy {
+		if p.procs[proc.id] == proc && proc.state == stateRunning {
+			p.closeProcessLocked(proc)
 		}
 	}
-	return procs
 }
 
-// reconcileIdleLocked 让池内活跃进程数向 MinIdleProcesses 对齐：少了补建，多了回收空闲超时的。
-//
-// 活跃进程指未进入 closing 的进程（包含 running、configuring、starting），无论是否正在处理请求；
-// 只要活跃进程数已达到 MinIdleProcesses 就不再额外补建。回收只处理超出下限的部分且仅回收空闲超时进程，
-// 空闲最久的先回收，保证回收后活跃进程数不低于下限。
-func (p *PluginPool) reconcileIdleLocked(now time.Time) {
-	active := 0
+// rotateExpiredLocked 轮转超龄的已绑定进程：空闲直接关闭，忙碌标记为 drainRebuild。
+func (p *PluginPool) rotateExpiredLocked(now time.Time) {
+	for _, proc := range p.procs {
+		if proc.state != stateRunning || proc.provInsKey == "" || proc.drain != drainNone {
+			continue
+		}
+		maxAge := p.maxProcessAge(proc.id)
+		if maxAge <= 0 || now.Sub(proc.createdAt) < maxAge {
+			continue
+		}
+		if proc.inflight == 0 {
+			logs.Infof("plugin %s process %d reached max age, closing idle process for instance %s",
+				p.pluginName, proc.id, proc.providerInsID)
+			p.closeProcessLocked(proc)
+			continue
+		}
+		proc.drain = drainRebuild
+		logs.Infof("plugin %s process %d reached max age, draining busy process for instance %s, inflight: %d",
+			p.pluginName, proc.id, proc.providerInsID, proc.inflight)
+	}
+}
+
+func (p *PluginPool) maxProcessAge(procID uint64) time.Duration {
+	if p.cfg.MaxProcessAge <= 0 {
+		return 0
+	}
+	// 按进程 ID 映射到 [-15%, +15%]，避免同批创建的进程同时轮转。
+	offset := int64(procID%(rotationJitterPercent*2+1)) - rotationJitterPercent
+	return p.cfg.MaxProcessAge + time.Duration(float64(p.cfg.MaxProcessAge)*float64(offset)/100)
+}
+
+// recycleIdleLocked 回收超时空闲进程，保留未绑定保底数。
+func (p *PluginPool) recycleIdleLocked(now time.Time) {
+	unbound := 0
 	var expired []*pluginProcess
 	for _, proc := range p.procs {
-		if proc.state != stateClosing {
-			active++
+		if proc.unbound() {
+			unbound++
 		}
 		if proc.idle() && now.Sub(proc.idleSince) >= p.cfg.IdleReclaimTimeout {
 			expired = append(expired, proc)
 		}
 	}
 
-	if active < p.cfg.MinIdleProcesses {
-		n := min(p.cfg.MinIdleProcesses-active, p.cfg.MaxProcesses-len(p.procs))
-		for i := 0; i < n; i++ {
-			p.startCreateLocked(nil)
+	slices.SortFunc(expired, compareIdle)
+	for _, proc := range expired {
+		if proc.unbound() {
+			if unbound <= p.cfg.MinUnbindProcesses {
+				continue
+			}
+			unbound--
 		}
-		return
+		p.closeProcessLocked(proc)
+	}
+}
+
+// ensureMinUnboundLocked 补齐未绑定保底进程数，不超过容量上限。
+func (p *PluginPool) ensureMinUnboundLocked() {
+	unbound := 0
+	for _, proc := range p.procs {
+		if proc.unbound() {
+			unbound++
+		}
 	}
 
-	slices.SortFunc(expired, compareIdle)
-	n := min(active-p.cfg.MinIdleProcesses, len(expired))
-	for _, proc := range expired[:n] {
-		p.closeProcessLocked(proc)
+	n := min(p.cfg.MinUnbindProcesses-unbound, p.cfg.MaxProcesses-len(p.procs))
+	for i := 0; i < n; i++ {
+		p.startCreateLocked(nil)
 	}
 }

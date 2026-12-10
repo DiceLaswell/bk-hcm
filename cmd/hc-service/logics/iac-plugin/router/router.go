@@ -83,7 +83,12 @@ func (s *Service) acquireTFAdaptor(kt *kit.Kit, routeCtx *RouteContext,
 		return nil, errf.Newf(errf.Aborted,
 			"get process pool for plugin %s failed: %v", routeCtx.Plugin.PluginName, err)
 	}
-	return adaptor.NewTFPluginAdaptor(kt, pluginPool, routeCtx.Schema, instanceID, routeCtx.Properties)
+	return adaptor.NewTFPluginAdaptor(kt, pluginPool, routeCtx.Schema, pool.AcquireRequest{
+		ProviderInsID:     instanceID,
+		ProviderInsKey:    routeCtx.ProviderInsKey,
+		ProviderConfigKey: routeCtx.ProviderConfigKey,
+		Config:            routeCtx.Properties,
+	})
 }
 
 // Resolve validates plugin enabled state, active schema type_name and capabilities, and instance ownership
@@ -125,11 +130,12 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 		return nil, err
 	}
 
-	props, err := s.getInstanceProperties(kt, commonReq.Plugin, commonReq.PluginInstanceID)
+	insProps, err := s.getInstanceProperties(kt, commonReq.Plugin, commonReq.PluginInstanceID)
 	if err != nil {
 		return nil, err
 	}
 
+	props := insProps
 	if len(commonReq.ProviderConfig) > 0 {
 		if schema.ConfigSchema == nil || schema.ConfigSchema.Block == nil {
 			logs.Errorf("provider config schema block is nil, plugin: %s@%s, instance_id: %s, rid: %s",
@@ -138,7 +144,7 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 				commonReq.Plugin, targetPlugin.PluginVersion)
 		}
 		props, err = plugininst.MergeAndValidateProviderConfig(
-			schema.ConfigSchema.Block, props, commonReq.ProviderConfig)
+			schema.ConfigSchema.Block, insProps, commonReq.ProviderConfig)
 		if err != nil {
 			logs.Errorf("merge and validate provider_config failed, err: %v, plugin: %s@%s, instance_id: %s, rid: %s",
 				err, commonReq.Plugin, targetPlugin.PluginVersion, commonReq.PluginInstanceID, kt.Rid)
@@ -146,10 +152,22 @@ func (s *Service) resolveWithConfigType(kt *kit.Kit, commonReq proto.CommonInsta
 		}
 	}
 
+	var insKey, configKey string
+	if targetPlugin.Protocol == enumor.IaCPluginProtocolTFProvider {
+		insKey, configKey, err = plugininst.GetProviderConfigKeys(insProps, props)
+		if err != nil {
+			logs.Errorf("compute provider config keys failed, err: %v, plugin: %s@%s, instance_id: %s, rid: %s",
+				err, commonReq.Plugin, targetPlugin.PluginVersion, commonReq.PluginInstanceID, kt.Rid)
+			return nil, err
+		}
+	}
+
 	return &RouteContext{
-		Plugin:     targetPlugin,
-		Schema:     schema,
-		Properties: props,
+		Plugin:            targetPlugin,
+		Schema:            schema,
+		Properties:        props,
+		ProviderInsKey:    insKey,
+		ProviderConfigKey: configKey,
 	}, nil
 }
 

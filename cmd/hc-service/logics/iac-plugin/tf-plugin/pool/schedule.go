@@ -27,65 +27,35 @@ import (
 	"hcm/pkg/metrics"
 )
 
-type action uint8
+// 本文件的 pick* 方法只读进程表，不自行加锁；调用方必须持有 poolLock。
 
-const (
-	actionBusy action = iota
-	actionDeliver
-	actionWait
-	actionConfigure
-	actionCreate
-)
-
-// pickLocked selects a process for key by priority:
-// 1. running process with matching valid key and free lease slot;
-// 2. starting/configuring process preparing for the same key before deadline;
-// 3. idle running process (unbound/expired preferred over bound to another key);
-// 4. create a new process if below MaxProcesses.
-func (p *PluginPool) pickLocked(now time.Time, key string) (*pluginProcess, action) {
-	if proc := p.pickMatchedLocked(now, key); proc != nil {
-		return proc, actionDeliver
-	}
-	if proc := p.pickPreparingLocked(now, key); proc != nil {
-		return proc, actionWait
-	}
-	if proc := p.pickIdleLocked(now); proc != nil {
-		return proc, actionConfigure
-	}
-	if len(p.procs) < p.cfg.MaxProcesses {
-		return nil, actionCreate
-	}
-	return nil, actionBusy
-}
-
-func (p *PluginPool) pickMatchedLocked(now time.Time, key string) *pluginProcess {
+// pickReuse 优先复用在途请求最多且未满的进程，避免请求分散到多个进程。
+func (p *PluginPool) pickReuse(configKey string) *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
-		if proc.state != stateRunning || proc.draining || proc.inflight >= p.cfg.MaxLeasesPerProcess ||
-			!proc.binding.valid(now, p.cfg.MaxConfigAge) || proc.binding.key != key {
+		if !proc.Reusable(configKey, p.cfg.MaxLeasesPerProcess) {
 			continue
 		}
-		if best == nil || betterMatch(proc, best) {
+		if best == nil || betterReuse(proc, best) {
 			best = proc
 		}
 	}
 	return best
 }
 
-func betterMatch(a, b *pluginProcess) bool {
+func betterReuse(a, b *pluginProcess) bool {
 	if a.inflight != b.inflight {
 		return a.inflight > b.inflight
-	}
-	if !a.binding.boundAt.Equal(b.binding.boundAt) {
-		return a.binding.boundAt.After(b.binding.boundAt)
 	}
 	return a.id < b.id
 }
 
-func (p *PluginPool) pickPreparingLocked(now time.Time, key string) *pluginProcess {
+// pickReusePreparing 选择同配置的正在准备的进程，不比较绑定实例。
+func (p *PluginPool) pickReusePreparing(now time.Time, configKey string) *pluginProcess {
 	var best *pluginProcess
 	for _, proc := range p.procs {
-		if proc.prep == nil || !now.Before(proc.prep.deadline) || proc.binding == nil || proc.binding.key != key {
+		prep := proc.prep
+		if prep == nil || prep.provCfgKey != configKey || !now.Before(prep.deadline) {
 			continue
 		}
 		if best == nil || proc.id < best.id {
@@ -95,30 +65,65 @@ func (p *PluginPool) pickPreparingLocked(now time.Time, key string) *pluginProce
 	return best
 }
 
-func (p *PluginPool) pickIdleLocked(now time.Time) *pluginProcess {
-	var best *pluginProcess
+// pickConfigCandidate 依次选择同实例空闲、未绑定空闲、未绑定正在启动的进程。
+func (p *PluginPool) pickConfigCandidate(insKey string) *pluginProcess {
+	var ready, starting *pluginProcess
 	for _, proc := range p.procs {
-		if !proc.idle() {
+		if proc.state == stateStarting && proc.unbound() {
+			if starting == nil || proc.id < starting.id {
+				starting = proc
+			}
 			continue
 		}
-		if best == nil || p.betterIdle(now, proc, best) {
-			best = proc
+		if !proc.idle() || (proc.provInsKey != insKey && !proc.unbound()) {
+			continue
+		}
+		if ready == nil || betterIdle(proc, ready) {
+			ready = proc
 		}
 	}
-	return best
+	if ready != nil {
+		return ready
+	}
+	return starting
 }
 
-func (p *PluginPool) betterIdle(now time.Time, a, b *pluginProcess) bool {
-	aValid := a.binding.valid(now, p.cfg.MaxConfigAge)
-	bValid := b.binding.valid(now, p.cfg.MaxConfigAge)
-	if aValid != bValid {
-		return !aValid
+// betterIdle 优先选已绑定的候选；其他实例已在选候选时排除。
+func betterIdle(a, b *pluginProcess) bool {
+	aBound := a.provInsKey != ""
+	bBound := b.provInsKey != ""
+	if aBound && !bBound {
+		return true
+	}
+	if !aBound && bBound {
+		return false
 	}
 	return compareIdle(a, b) < 0
 }
 
+// compareIdle sorts by longest idle time, then by lowest process ID.
 func compareIdle(a, b *pluginProcess) int {
-	return cmp.Or(a.idleSince.Compare(b.idleSince), cmp.Compare(a.id, b.id))
+	if order := a.idleSince.Compare(b.idleSince); order != 0 {
+		return order
+	}
+	return cmp.Compare(a.id, b.id)
+}
+
+// pickReplace 选择满足最小驻留时长、空闲最久的其他实例进程。
+func (p *PluginPool) pickReplace(now time.Time, insKey string) *pluginProcess {
+	var best *pluginProcess
+	for _, proc := range p.procs {
+		if !proc.idle() || proc.provInsKey == "" || proc.provInsKey == insKey {
+			continue
+		}
+		if now.Sub(proc.createdAt) < p.cfg.MinProcessAge {
+			continue
+		}
+		if best == nil || compareIdle(proc, best) < 0 {
+			best = proc
+		}
+	}
+	return best
 }
 
 func (p *PluginPool) newLeaseLocked(proc *pluginProcess) *Lease {
@@ -126,37 +131,45 @@ func (p *PluginPool) newLeaseLocked(proc *pluginProcess) *Lease {
 	return &Lease{pool: p, procID: proc.id, exec: proc.exec, acquiredAt: p.now()}
 }
 
-func (p *PluginPool) triggerDrainLocked() {
-	proc := p.pickDrainLocked()
-	if proc == nil {
-		return
+// triggerDrainLocked 标记腾位模式：在途归零后，同实例只清配置，跨实例关闭并重建。
+func (p *PluginPool) triggerDrainLocked(insKey string) {
+	proc := p.pickDrain(p.now())
+	if proc != nil {
+		if proc.provInsKey == insKey {
+			proc.drain = drainUnbind
+		} else {
+			proc.drain = drainRebuild
+		}
+		logs.Infof("plugin %s process %d starts draining, identity: %s, inflight: %d", p.pluginName, proc.id,
+			proc.providerInsID, proc.inflight)
 	}
-	proc.draining = true
-	logs.Infof("plugin %s process %d starts draining, identity: %s, inflight: %d", p.pluginName, proc.id,
-		proc.binding.logKey(), proc.inflight)
 	metrics.IncPluginPoolDrain(p.pluginName)
 }
 
-func (p *PluginPool) pickDrainLocked() *pluginProcess {
-	draining := 0
-	var target *pluginProcess
-	for _, proc := range p.procs {
-		if proc.draining {
-			draining++
-			continue
-		}
-		if proc.state != stateRunning || proc.inflight == 0 {
-			continue
-		}
-		if target == nil || betterDrain(proc, target) {
-			target = proc
-		}
-	}
-
-	if draining >= p.cfg.drainLimit() {
+// pickDrain 优先选在途最少的进程；正在关闭的腾位进程仍占名额。
+func (p *PluginPool) pickDrain(now time.Time) *pluginProcess {
+	remaining := p.cfg.drainLimit(len(p.procs))
+	if remaining == 0 {
 		return nil
 	}
-	return target
+
+	var best *pluginProcess
+	for _, proc := range p.procs {
+		if proc.drain != drainNone {
+			remaining--
+			if remaining == 0 {
+				return nil
+			}
+			continue
+		}
+		if proc.state != stateRunning || proc.inflight == 0 || now.Sub(proc.createdAt) < p.cfg.MinProcessAge {
+			continue
+		}
+		if best == nil || betterDrain(proc, best) {
+			best = proc
+		}
+	}
+	return best
 }
 
 func betterDrain(a, b *pluginProcess) bool {

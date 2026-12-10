@@ -23,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"hcm/pkg/criteria/enumor"
+
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -32,18 +34,6 @@ const PluginPoolSubSys = "plugin_pool"
 const (
 	labelPlugin = "plugin"
 	labelResult = "result"
-)
-
-// PluginPoolAcquireResult represents the outcome category of a plugin pool Acquire call.
-type PluginPoolAcquireResult string
-
-const (
-	// PluginPoolAcquireSuccess indicates a process lease was acquired.
-	PluginPoolAcquireSuccess PluginPoolAcquireResult = "success"
-	// PluginPoolAcquireBusy indicates no process slot was available in time.
-	PluginPoolAcquireBusy PluginPoolAcquireResult = "busy"
-	// PluginPoolAcquireFailed indicates acquire failed due to an error or cancellation.
-	PluginPoolAcquireFailed PluginPoolAcquireResult = "failed"
 )
 
 type pluginPoolMetric struct {
@@ -82,7 +72,7 @@ func initPluginPoolMetric() {
 			Namespace: Namespace,
 			Subsystem: PluginPoolSubSys,
 			Name:      "drains_total",
-			Help:      "the total process drains triggered when the pool has no free process.",
+			Help:      "the total drain attempts when the pool has no free process.",
 		}, []string{labelPlugin})
 		Register().MustRegister(m.drainTotal)
 
@@ -91,9 +81,9 @@ func initPluginPoolMetric() {
 }
 
 // IncPluginPoolAcquire records one Acquire call.
-func IncPluginPoolAcquire(plugin string, result PluginPoolAcquireResult) {
+func IncPluginPoolAcquire(plugin string, metricResult enumor.TFPluginAcquireMetricResult) {
 	initPluginPoolMetric()
-	pluginPool.acquireTotal.WithLabelValues(plugin, string(result)).Inc()
+	pluginPool.acquireTotal.WithLabelValues(plugin, string(metricResult)).Inc()
 }
 
 // ObservePluginPoolLeaseHold records how long one lease was held.
@@ -102,7 +92,7 @@ func ObservePluginPoolLeaseHold(plugin string, hold time.Duration) {
 	pluginPool.leaseHold.WithLabelValues(plugin).Observe(hold.Seconds())
 }
 
-// IncPluginPoolDrain records one triggered process drain.
+// IncPluginPoolDrain records one drain attempt.
 func IncPluginPoolDrain(plugin string) {
 	initPluginPoolMetric()
 	pluginPool.drainTotal.WithLabelValues(plugin).Inc()
@@ -110,11 +100,13 @@ func IncPluginPoolDrain(plugin string) {
 
 // PluginPoolStats represents a point-in-time snapshot of a plugin process pool.
 type PluginPoolStats struct {
-	Processes           map[string]int
-	DrainingProcesses   int
-	InflightLeases      int
-	MaxProcesses        int
-	MaxLeasesPerProcess int
+	Processes                  map[string]int
+	DrainingProcesses          int
+	InflightLeases             int
+	MaxProcesses               int
+	MaxLeasesPerProcess        int
+	ProcessResidentMemoryBytes float64
+	ProcessCPUSecondsTotal     float64
 }
 
 // RegisterPluginPoolStats registers a single gauge collector for all plugin process pools
@@ -141,6 +133,8 @@ type pluginPoolCollector struct {
 	inflightLeases *prometheus.Desc
 	maxProcesses   *prometheus.Desc
 	maxLeases      *prometheus.Desc
+	processMemRSS  *prometheus.Desc
+	processCPU     *prometheus.Desc
 }
 
 func newPluginPoolCollector(stats func() map[string]PluginPoolStats) *pluginPoolCollector {
@@ -151,6 +145,16 @@ func newPluginPoolCollector(stats func() map[string]PluginPoolStats) *pluginPool
 		inflightLeases: newPluginPoolDesc("inflight_leases", "the number of leases not yet released.", labelPlugin),
 		maxProcesses:   newPluginPoolDesc("max_processes", "the configured max processes of the pool.", labelPlugin),
 		maxLeases:      newPluginPoolDesc("max_leases_per_process", "the configured max leases per process.", labelPlugin),
+		processMemRSS: newPluginPoolDesc(
+			"process_resident_memory_bytes",
+			"the total resident memory (RSS) in bytes of alive plugin processes.",
+			labelPlugin,
+		),
+		processCPU: newPluginPoolDesc(
+			"process_cpu_seconds_total",
+			"the cumulative user and system CPU time in seconds consumed by plugin processes.",
+			labelPlugin,
+		),
 	}
 }
 
@@ -165,6 +169,8 @@ func (c *pluginPoolCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.inflightLeases
 	ch <- c.maxProcesses
 	ch <- c.maxLeases
+	ch <- c.processMemRSS
+	ch <- c.processCPU
 }
 
 // Collect implements prometheus.Collector.
@@ -177,5 +183,7 @@ func (c *pluginPoolCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.inflightLeases, prometheus.GaugeValue, float64(s.InflightLeases), plugin)
 		ch <- prometheus.MustNewConstMetric(c.maxProcesses, prometheus.GaugeValue, float64(s.MaxProcesses), plugin)
 		ch <- prometheus.MustNewConstMetric(c.maxLeases, prometheus.GaugeValue, float64(s.MaxLeasesPerProcess), plugin)
+		ch <- prometheus.MustNewConstMetric(c.processMemRSS, prometheus.GaugeValue, s.ProcessResidentMemoryBytes, plugin)
+		ch <- prometheus.MustNewConstMetric(c.processCPU, prometheus.CounterValue, s.ProcessCPUSecondsTotal, plugin)
 	}
 }

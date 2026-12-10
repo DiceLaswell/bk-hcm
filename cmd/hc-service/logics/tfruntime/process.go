@@ -24,8 +24,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"sync"
+	"time"
 
 	"hcm/cmd/hc-service/logics/tfruntime/executor"
 	"hcm/pkg/cc"
@@ -65,7 +67,10 @@ type ProcessManager struct {
 	tfLog string
 
 	executor             *executor.PluginExecutor
+	pgid                 int
+	tmpDir               string
 	codec                executor.ValueCodec
+	schemas              *executor.RuntimeSchemas
 	disableShutdownWatch bool
 	starting             bool
 	// started stays set after a successful Start. Close does not clear it.
@@ -97,9 +102,18 @@ func (m *ProcessManager) SetValueCodec(codec executor.ValueCodec) {
 	}
 }
 
+// SetSchemas installs shared read-only protocol schemas onto the executor.
+// Schemas set before Start are copied onto the executor once launched.
+func (m *ProcessManager) SetSchemas(schemas *executor.RuntimeSchemas) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.schemas = schemas
+	if m.executor != nil && schemas != nil {
+		m.executor.SetSchemas(schemas)
+	}
+}
+
 // DisableShutdownWatch prevents Start from registering a global shutdown watcher.
-// Callers that manage process shutdown themselves (such as a process pool) should call
-// this before Start and close the manager during their own shutdown sequence.
 func (m *ProcessManager) DisableShutdownWatch() {
 	m.mu.Lock()
 	m.disableShutdownWatch = true
@@ -129,13 +143,18 @@ func (m *ProcessManager) Start(ctx context.Context) (executor.Executor, error) {
 		m.mu.Unlock()
 	}()
 
-	exec, err := m.launch(ctx)
+	exec, pgid, tmpDir, err := m.launch(ctx)
 	if err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
 	m.executor = exec
+	m.pgid = pgid
+	m.tmpDir = tmpDir
 	exec.SetCodec(m.codec)
+	if m.schemas != nil {
+		exec.SetSchemas(m.schemas)
+	}
 	m.starting = false
 	m.started = true
 	watchShutdown := !m.disableShutdownWatch
@@ -157,19 +176,34 @@ func (m *ProcessManager) beginStart() error {
 	return nil
 }
 
-func (m *ProcessManager) launch(ctx context.Context) (*executor.PluginExecutor, error) {
-	env, err := pluginEnv(m.tfLog)
+func (m *ProcessManager) launch(ctx context.Context) (*executor.PluginExecutor, int, string, error) {
+	tmpDir, err := newPluginTempDir()
 	if err != nil {
-		return nil, err
+		return nil, 0, "", fmt.Errorf("create plugin temp dir failed: %w", err)
+	}
+	cleanupDir := true
+	defer func() {
+		if cleanupDir {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	env, err := pluginEnv(m.tfLog, tmpDir)
+	if err != nil {
+		return nil, 0, "", err
 	}
 	cmd := exec.Command(m.path, m.args...)
 	cmd.Dir = m.dir
+	if cmd.Dir == "" {
+		cmd.Dir = tmpDir
+	}
 	cmd.Env = env
+	setProcessGroup(cmd)
 
 	// TODO version 应该来自 GetSchema
 	sink, err := newPluginLogs(m.name, "")
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	minPort, maxPort := pluginPorts()
 	cfg := newPluginClientConfig(cmd, minPort, maxPort)
@@ -177,17 +211,33 @@ func (m *ProcessManager) launch(ctx context.Context) (*executor.PluginExecutor, 
 	cfg.SyncStdout = sink.stdout
 	cfg.SyncStderr = sink.stderr
 	cfg.Logger = sink.logger()
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = sink.Close()
+			return nil, 0, "", context.DeadlineExceeded
+		}
+		cfg.StartTimeout = remaining
+	}
 
 	client := plugin.NewClient(cfg)
-	executor, err := connectPlugin(ctx, client, sink)
+	exec, err := connectPlugin(ctx, client, sink)
 	if err != nil {
+		if cmd.Process != nil {
+			killProcessGroup(cmd.Process.Pid)
+		}
 		client.Kill()
 		_ = sink.Close()
-		return nil, err
+		return nil, 0, "", err
+	}
+	pgid := 0
+	if cmd.Process != nil {
+		pgid = cmd.Process.Pid
 	}
 	// TODO version 应该来自 GetSchema
-	executor.Attach(client, sink, m.name, "")
-	return executor, nil
+	exec.Attach(client, sink, m.name, "")
+	cleanupDir = false
+	return exec, pgid, tmpDir, nil
 }
 
 func connectPlugin(ctx context.Context, client *plugin.Client, sink *pluginLogs) (*executor.PluginExecutor, error) {
@@ -232,17 +282,24 @@ func pluginPID(client *plugin.Client) (string, error) {
 	return pid, nil
 }
 
-// Exited reports whether this manager's plugin process has exited.
-// A manager that has not been started returns false. After Close, the process is gone and Exited returns true.
+// Exited reports whether this manager's plugin process has actually exited.
 func (m *ProcessManager) Exited() bool {
 	m.mu.Lock()
 	exec := m.executor
-	started := m.started
 	m.mu.Unlock()
-	if exec == nil {
-		return started
+	return exec != nil && exec.Exited()
+}
+
+// PID returns the OS process ID of the running plugin process, or 0 if not started or already exited.
+func (m *ProcessManager) PID() int {
+	m.mu.Lock()
+	exec := m.executor
+	pid := m.pgid
+	m.mu.Unlock()
+	if exec == nil || exec.Exited() {
+		return 0
 	}
-	return exec.Exited()
+	return pid
 }
 
 // CheckHealth reports whether the plugin gRPC connection is still healthy.
@@ -258,16 +315,28 @@ func (m *ProcessManager) CheckHealth() error {
 }
 
 // Close stops this manager's process. It returns immediately when none is running.
-// The shutdown watch is woken after the running process has been stopped.
 func (m *ProcessManager) Close() error {
+	return m.CloseWithTimeout(0)
+}
+
+// CloseWithTimeout stops this manager's process, waiting at most grace for in-flight RPCs.
+// The temporary directory is removed once process exit is confirmed.
+func (m *ProcessManager) CloseWithTimeout(grace time.Duration) error {
 	m.mu.Lock()
 	exec := m.executor
-	m.executor = nil
+	pgid := m.pgid
+	tmpDir := m.tmpDir
 	m.mu.Unlock()
 	if exec == nil {
 		return nil
 	}
-	err := exec.Close()
+	err := exec.CloseWithTimeout(grace)
+	if pgid > 0 {
+		killProcessGroup(pgid)
+	}
+	if exec.Exited() && tmpDir != "" {
+		_ = os.RemoveAll(tmpDir)
+	}
 	m.markStopped()
 	return err
 }
@@ -276,9 +345,21 @@ func (m *ProcessManager) markStopped() {
 	m.stopOnce.Do(func() { close(m.stopped) })
 }
 
+func newPluginTempDir() (string, error) {
+	base := "/tmp"
+	if info, err := os.Stat(base); err != nil || !info.IsDir() {
+		base = os.TempDir()
+	}
+	tmpDir := filepath.Join(base, "iac-plugin")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(tmpDir, "")
+}
+
 // pluginEnv builds the explicit environment for one plugin process.
 // It does not copy os.Environ. go-plugin appends the magic cookie itself.
-func pluginEnv(tfLog string) ([]string, error) {
+func pluginEnv(tfLog, tmpDir string) ([]string, error) {
 	level := tfLog
 	if level == "" {
 		level = "ERROR"
@@ -288,10 +369,13 @@ func pluginEnv(tfLog string) ([]string, error) {
 	}
 
 	env := make([]string, 0, 4)
-	for _, key := range []string{"PATH", "TMPDIR"} {
-		if value, ok := os.LookupEnv(key); ok {
-			env = append(env, key+"="+value)
-		}
+	if value, ok := os.LookupEnv("PATH"); ok {
+		env = append(env, "PATH="+value)
+	}
+	if tmpDir != "" {
+		env = append(env, "TMPDIR="+tmpDir)
+	} else if value, ok := os.LookupEnv("TMPDIR"); ok {
+		env = append(env, "TMPDIR="+value)
 	}
 	env = append(env,
 		"TF_LOG="+level,

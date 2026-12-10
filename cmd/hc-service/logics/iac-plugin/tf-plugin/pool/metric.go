@@ -20,14 +20,23 @@
 package pool
 
 import (
+	"errors"
+
+	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/metrics"
 )
 
-func acquireFailure(err error) metrics.PluginPoolAcquireResult {
-	if err == ErrPoolBusy { //nolint:errorlint
-		return metrics.PluginPoolAcquireBusy
+func acquireMetricResult(err error) enumor.TFPluginAcquireMetricResult {
+	switch {
+	case err == nil:
+		return enumor.TFPluginAcquireSuccess
+	case errors.Is(err, ErrWaitPrepareTimeout):
+		return enumor.TFPluginAcquireWaitTimeout
+	case errors.Is(err, ErrPoolBusy):
+		return enumor.TFPluginAcquireBusy
+	default:
+		return enumor.TFPluginAcquireOther
 	}
-	return metrics.PluginPoolAcquireFailed
 }
 
 func (p *PluginPool) stats() metrics.PluginPoolStats {
@@ -40,14 +49,26 @@ func (p *PluginPool) stats() metrics.PluginPoolStats {
 	}
 
 	p.poolLock.Lock()
-	defer p.poolLock.Unlock()
-
+	pids := make([]procPID, 0, len(p.procs))
 	for _, proc := range p.procs {
 		s.Processes[string(proc.state)]++
 		s.InflightLeases += proc.inflight
-		if proc.draining {
+		if proc.drain != drainNone {
 			s.DrainingProcesses++
 		}
+		pids = append(pids, procPID{id: proc.id, pid: proc.pid()})
 	}
+	p.poolLock.Unlock()
+
+	rssBytes, cpuTotal := p.usage.collect(pids)
+	s.ProcessResidentMemoryBytes = float64(rssBytes)
+	s.ProcessCPUSecondsTotal = cpuTotal
 	return s
+}
+
+func (p *PluginPool) recordProcessCPU(proc *pluginProcess) {
+	if proc == nil {
+		return
+	}
+	p.usage.record(proc.id, proc.pid())
 }

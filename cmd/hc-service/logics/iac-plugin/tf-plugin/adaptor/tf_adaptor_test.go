@@ -31,12 +31,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/pool"
 	"hcm/cmd/hc-service/logics/tfruntime/codec"
 	"hcm/cmd/hc-service/logics/tfruntime/executor"
 	"hcm/cmd/hc-service/types"
 	coreplugin "hcm/pkg/api/core/plugin"
 	proto "hcm/pkg/api/hc-service/iac-plugin"
+	dsset "hcm/pkg/client/data-service"
 	"hcm/pkg/criteria/enumor"
 	"hcm/pkg/criteria/errf"
 	"hcm/pkg/kit"
@@ -639,6 +641,9 @@ func TestTFPluginAdaptor_NewAdaptorPoolClosedAndSecretRedaction(t *testing.T) {
 		Verbosity:      3,
 	})
 
+	schemaMgr := pluginschema.NewSchemaManager(&dsset.Client{}, 0)
+	t.Cleanup(schemaMgr.Close)
+
 	p, err := pool.NewPluginPool(pool.Options{
 		PluginName:    "tencentcloud",
 		PluginVersion: "1.81.5",
@@ -646,6 +651,7 @@ func TestTFPluginAdaptor_NewAdaptorPoolClosedAndSecretRedaction(t *testing.T) {
 		Config: pool.PoolConfig{
 			MaxProcesses: 2,
 		},
+		SchemaManager: schemaMgr,
 	})
 	require.NoError(t, err)
 	require.NoError(t, p.Close(context.Background()))
@@ -655,7 +661,12 @@ func TestTFPluginAdaptor_NewAdaptorPoolClosedAndSecretRedaction(t *testing.T) {
 		"secret_id":  "AKID123456",
 		"secret_key": secretMarker,
 	}
-	_, acquireErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), "inst-sec-01", props)
+	_, acquireErr := NewTFPluginAdaptor(kt, p, buildTestPluginSchema(), pool.AcquireRequest{
+		ProviderInsID:     "inst-sec-01",
+		ProviderInsKey:    "ins-key-01",
+		ProviderConfigKey: "cfg-key-01",
+		Config:            props,
+	})
 	require.Error(t, acquireErr)
 	assert.Equal(t, errf.Aborted, errf.Error(acquireErr).Code)
 	assert.NotContains(t, acquireErr.Error(), secretMarker)

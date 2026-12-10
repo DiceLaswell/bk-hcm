@@ -49,7 +49,7 @@ type TFPluginAdaptor struct {
 
 // NewTFPluginAdaptor 从目标插件进程池借出已完成 ConfigureProvider 的 Lease 并构造适配器。
 func NewTFPluginAdaptor(kt *kit.Kit, p *pool.PluginPool, schema *coreplugin.PluginSchema,
-	instanceID string, properties map[string]any) (*TFPluginAdaptor, error) {
+	acquireReq pool.AcquireRequest) (*TFPluginAdaptor, error) {
 
 	if kt == nil {
 		return nil, errf.New(errf.InvalidParameter, "kit is nil")
@@ -61,21 +61,19 @@ func NewTFPluginAdaptor(kt *kit.Kit, p *pool.PluginPool, schema *coreplugin.Plug
 		return nil, errf.New(errf.InvalidParameter, "plugin schema is nil")
 	}
 
-	lease, err := p.Acquire(kt, pool.AcquireRequest{
-		InstanceID: instanceID,
-		Config:     properties,
-	})
+	lease, err := p.Acquire(kt, acquireReq)
 	if err != nil {
 		// 日志与错误消息仅记录插件名、实例 ID 与底层错误，绝不打印明文 properties。
 		logs.Errorf("acquire plugin %s process lease for instance %s failed, err: %v, rid: %s",
-			schema.Plugin.Name, instanceID, err, kt.Rid)
+			schema.Plugin.Name, acquireReq.ProviderInsID, err, kt.Rid)
 		return nil, errf.Newf(errf.Aborted,
-			"acquire plugin %s process lease for instance %s failed: %v", schema.Plugin.Name, instanceID, err)
+			"acquire plugin %s process lease for instance %s failed: %v",
+			schema.Plugin.Name, acquireReq.ProviderInsID, err)
 	}
 
 	return &TFPluginAdaptor{
 		pluginName: schema.Plugin.Name,
-		instanceID: instanceID,
+		instanceID: acquireReq.ProviderInsID,
 		schema:     schema,
 		lease:      lease,
 	}, nil

@@ -787,6 +787,7 @@ func setupTFProviderRouterFixture(t testing.TB) (*mockDataStore, *Service, *pool
 
 	dataCli := newMockDataService(store)
 	schemaMgr := pluginschema.NewSchemaManager(dataCli, pluginschema.DefaultSchemaCacheTTL)
+	t.Cleanup(schemaMgr.Close)
 	selfExec, err := os.Executable()
 	require.NoError(t, err)
 	entry := discovery.PluginEntry{
@@ -795,16 +796,17 @@ func setupTFProviderRouterFixture(t testing.TB) (*mockDataStore, *Service, *pool
 		ExecPath:      selfExec,
 	}
 	plugins := map[string]discovery.PluginEntry{"tencentcloud": entry}
-	reg, err := pool.NewPluginRegistry(dataCli, plugins, pool.PluginRegistryOptions{
+	reg, err := pool.NewPluginRegistry(dataCli, schemaMgr, plugins, pool.PluginRegistryOptions{
 		Pool: pool.PoolConfig{
 			MaxProcesses:        2,
 			MaxLeasesPerProcess: 8,
-			MinIdleProcesses:    1,
+			MinUnbindProcesses:  1,
 		},
-		CheckInterval: time.Hour,
+		CheckInterval:     time.Hour,
+		MaxTotalProcesses: 2,
 	})
 	require.NoError(t, err)
-	reg.StartRefresh()
+	reg.StartSync()
 	t.Cleanup(func() { _ = reg.Close(context.Background()) })
 	require.Eventually(t, func() bool {
 		_, err := reg.GetPool("tencentcloud")
@@ -915,13 +917,17 @@ func TestRouter_TFProviderSecretRedactionAnd50GoroutinesConcurrent(t *testing.T)
 		Plugin: "tencentcloud", PluginInstanceID: "tc-inst", TypeName: "tencentcloud_biz",
 	}
 
-	// 1. 50 协程并发调用 Health、GetSchema 与全部 6 个运行态接口（池容量仅 2*8=16，验证 Lease 100% 归还才能全部完成）
+	// 1. 50 协程（限制同时并发数不超过单进程槽位 8）循环调用 Health、GetSchema 与全部 6 个运行态接口，
+	//    总计 300 次租约借还远超池容量（2*8=16），验证 Lease 100% 归还且无竞态。
 	const workers = 50
+	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := 0; i < workers; i++ {
 		go func() {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			kt := kit.New()
 			_, err := r.Health(kt, &proto.HealthReq{Plugin: "tencentcloud"})
 			assert.NoError(t, err)

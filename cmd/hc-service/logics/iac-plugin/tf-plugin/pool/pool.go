@@ -27,6 +27,8 @@ import (
 	"sync"
 	"time"
 
+	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
+	"hcm/cmd/hc-service/logics/tfruntime/executor"
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/metrics"
@@ -38,6 +40,24 @@ type Options struct {
 	PluginVersion string
 	ExecPath      string
 	Config        PoolConfig
+	SchemaManager *pluginschema.SchemaManager
+}
+
+// Validate checks required fields of Options.
+func (o Options) Validate() error {
+	if o.PluginName == "" {
+		return errors.New("plugin name should not be empty")
+	}
+	if o.PluginVersion == "" {
+		return errors.New("plugin version should not be empty")
+	}
+	if o.ExecPath == "" {
+		return errors.New("plugin exec path should not be empty")
+	}
+	if o.SchemaManager == nil {
+		return errors.New("schema manager should not be nil")
+	}
+	return nil
 }
 
 // PluginPool manages plugin processes for a single Terraform provider plugin.
@@ -46,25 +66,26 @@ type PluginPool struct {
 	pluginVersion string
 	execPath      string
 	cfg           PoolConfig
+	schemaMgr     *pluginschema.SchemaManager
 	now           func() time.Time
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeDone chan struct{}
 
 	poolLock sync.Mutex
 	procs    map[uint64]*pluginProcess
+	schemas  *executor.RuntimeSchemas
 	closed   bool
 	procSeq  uint64
+	usage    procUsageTracker
 }
 
 // NewPluginPool creates a plugin process pool and starts its health/idle check loop.
 func NewPluginPool(opts Options) (*PluginPool, error) {
-	if opts.PluginName == "" {
-		return nil, errors.New("plugin name should not be empty")
-	}
-	if opts.ExecPath == "" {
-		return nil, errors.New("plugin exec path should not be empty")
+	if err := opts.Validate(); err != nil {
+		return nil, err
 	}
 
 	cfg := opts.Config
@@ -79,6 +100,7 @@ func NewPluginPool(opts Options) (*PluginPool, error) {
 		pluginVersion: opts.PluginVersion,
 		execPath:      opts.ExecPath,
 		cfg:           cfg,
+		schemaMgr:     opts.SchemaManager,
 		now:           time.Now,
 		ctx:           ctx,
 		cancel:        cancel,
@@ -90,9 +112,12 @@ func NewPluginPool(opts Options) (*PluginPool, error) {
 	return p, nil
 }
 
-// AcquireRequest defines parameters for acquiring a plugin process lease.
+// AcquireRequest carries the resolved keys and configuration for acquiring a lease.
 type AcquireRequest struct {
-	InstanceID   string
+	ProviderInsID     string
+	ProviderInsKey    string
+	ProviderConfigKey string
+	// Config is read asynchronously and must not be modified after submission.
 	Config       map[string]any
 	TriggerDrain bool
 }
@@ -103,28 +128,29 @@ func (p *PluginPool) Acquire(kt *kit.Kit, req AcquireRequest) (*Lease, error) {
 		return nil, errors.New("kit should not be nil")
 	}
 
-	lease, result, err := p.acquire(kt, req)
-	metrics.IncPluginPoolAcquire(p.pluginName, result)
+	lease, prep, err := p.tryAcquireLease(req)
+	if err == nil && lease == nil {
+		lease, err = p.waitPrepare(kt, prep)
+	}
+	metrics.IncPluginPoolAcquire(p.pluginName, acquireMetricResult(err))
 	return lease, err
 }
 
-func (p *PluginPool) acquire(kt *kit.Kit, req AcquireRequest) (*Lease, metrics.PluginPoolAcquireResult, error) {
-	binding, err := newBinding(req.InstanceID, req.Config)
-	if err != nil {
-		return nil, metrics.PluginPoolAcquireFailed, err
+// tryAcquireLease 在池锁内分配 lease 或返回准备信号。调用方在锁外等准备完成，不等其他 lease 归还。
+//
+// 以请求 (insKey=A, configKey=C1) 为例，按顺序尝试：
+//  1. 直接复用：只看 configKey。(B, C1) 可接新请求时，直接交付 lease，绑定实例仍是 B。
+//  2. 共用准备：已有未超时的准备任务以 C1 为目标时，返回同一个准备信号。
+//  3. 改配或认领：依次选同实例空闲进程（如 (A, C2)）、未绑定的空闲进程、未绑定且正在启动的进程。
+//     空闲进程立即开始配置；正在启动的进程启动完成后再配置。
+//  4. 新建：有空槽就启动新进程，按 (A, C1) 配置。
+//  5. 重建：池满时，从达到最小驻留时长的其他实例进程中选空闲最久的；确认旧进程退出后再建 (A, C1)。
+//  6. 返回池忙：以上都不可用时，只在请求带标记时尝试腾位，不等待腾位完成。
+func (p *PluginPool) tryAcquireLease(req AcquireRequest) (*Lease, *prepare, error) {
+	if req.ProviderInsID == "" || req.ProviderInsKey == "" || req.ProviderConfigKey == "" {
+		return nil, nil, fmt.Errorf("%w: provider instance id, instance key and config key are required", ErrInvalidRequest)
 	}
 
-	lease, prep, err := p.tryAcquire(binding, req.TriggerDrain)
-	switch {
-	case err != nil:
-		return nil, acquireFailure(err), err
-	case lease != nil:
-		return lease, metrics.PluginPoolAcquireSuccess, nil
-	}
-	return p.waitPrepare(kt, binding.key, prep)
-}
-
-func (p *PluginPool) tryAcquire(target *binding, triggerDrain bool) (*Lease, *prepare, error) {
 	p.poolLock.Lock()
 	defer p.poolLock.Unlock()
 
@@ -132,57 +158,74 @@ func (p *PluginPool) tryAcquire(target *binding, triggerDrain bool) (*Lease, *pr
 		return nil, nil, ErrPoolClosed
 	}
 
-	proc, act := p.pickLocked(p.now(), target.key)
-	switch act {
-	case actionDeliver:
+	now := p.now()
+	//1. 复用同配置进程
+	if proc := p.pickReuse(req.ProviderConfigKey); proc != nil {
 		return p.newLeaseLocked(proc), nil, nil
-	case actionWait:
-		return nil, proc.prep, nil
-	case actionConfigure:
-		p.startConfigureLocked(proc, target)
-		return nil, proc.prep, nil
-	case actionCreate:
-		return nil, p.startCreateLocked(target).prep, nil
-	default:
-		if triggerDrain {
-			p.triggerDrainLocked()
-		}
-		return nil, nil, ErrPoolBusy
 	}
+	//2. 等待同配置的正在准备的进程
+	if proc := p.pickReusePreparing(now, req.ProviderConfigKey); proc != nil {
+		return nil, proc.prep, nil
+	}
+
+	timeout := p.cfg.StartTimeout + p.cfg.ConfigureTimeout
+	//3. 选择进程来配置：同实例空闲进程->未绑定空闲进程->未绑定正在启动的进程
+	if proc := p.pickConfigCandidate(req.ProviderInsKey); proc != nil {
+		if proc.state == stateStarting {
+			proc.prep = newPrepare(now.Add(timeout), req)
+		} else {
+			p.startConfigureLocked(proc, req)
+		}
+		return nil, proc.prep, nil
+	}
+	//4. 新建进程
+	if len(p.procs) < p.cfg.MaxProcesses {
+		prep := newPrepare(now.Add(timeout), req)
+		p.startCreateLocked(prep)
+		return nil, prep, nil
+	}
+	//5. 重建进程
+	if proc := p.pickReplace(now, req.ProviderInsKey); proc != nil {
+		prep := newPrepare(now.Add(p.cfg.GraceCloseTimeout+timeout), req)
+		//进程退出时，如果挂载了准备信号，说明是重建，旧进程关闭后会同时拉起一个新进程
+		proc.prep = prep
+		p.closeProcessLocked(proc)
+		return nil, prep, nil
+	}
+	if req.TriggerDrain {
+		p.triggerDrainLocked(req.ProviderInsKey)
+	}
+	return nil, nil, ErrPoolBusy
 }
 
-func (p *PluginPool) waitPrepare(kt *kit.Kit, key string, prep *prepare) (
-	*Lease, metrics.PluginPoolAcquireResult, error) {
-
+func (p *PluginPool) waitPrepare(kt *kit.Kit, prep *prepare) (*Lease, error) {
 	ctx := kt.Ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	timer := time.NewTimer(prep.deadline.Sub(p.now()))
-	defer timer.Stop()
+	waitCtx, cancel := context.WithTimeout(ctx, prep.deadline.Sub(p.now()))
+	defer cancel()
 
 	select {
 	case <-prep.done:
-	case <-ctx.Done():
-		return nil, metrics.PluginPoolAcquireFailed, ctx.Err()
-	case <-timer.C:
-		return nil, metrics.PluginPoolAcquireBusy, fmt.Errorf("%w: wait for plugin %s process to be prepared timeout",
-			ErrPoolBusy, p.pluginName)
+	case <-waitCtx.Done():
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if waitCtx.Err() != nil {
+		return nil, fmt.Errorf("%w, plugin: %s", ErrWaitPrepareTimeout, p.pluginName)
+	}
 	if prep.err != nil {
-		return nil, acquireFailure(prep.err), prep.err
+		return nil, prep.err
 	}
 
-	lease, err := p.takePrepared(key)
-	if err != nil {
-		return nil, acquireFailure(err), err
-	}
-	return lease, metrics.PluginPoolAcquireSuccess, nil
+	return p.prepareFinish(prep.provCfgKey)
 }
 
-func (p *PluginPool) takePrepared(key string) (*Lease, error) {
+func (p *PluginPool) prepareFinish(configKey string) (*Lease, error) {
 	p.poolLock.Lock()
 	defer p.poolLock.Unlock()
 
@@ -190,7 +233,7 @@ func (p *PluginPool) takePrepared(key string) (*Lease, error) {
 		return nil, ErrPoolClosed
 	}
 
-	proc := p.pickMatchedLocked(p.now(), key)
+	proc := p.pickReuse(configKey)
 	if proc == nil {
 		return nil, ErrPoolBusy
 	}
@@ -218,54 +261,78 @@ func (p *PluginPool) release(l *Lease) {
 		return
 	}
 
-	if proc.draining {
-		logs.Infof("plugin %s process %d drained, unbound from %s", p.pluginName, proc.id, proc.binding.logKey())
-		proc.draining = false
-		proc.binding = nil
+	switch proc.drain {
+	case drainUnbind:
+		logs.Infof("plugin %s process %d drained, cleared config for instance %s", p.pluginName, proc.id,
+			proc.providerInsID)
+		proc.drain = drainNone
+		proc.provCfgKey = ""
+	case drainRebuild:
+		p.closeProcessLocked(proc)
+		return
 	}
 	proc.idleSince = p.now()
 }
 
 // Close stops accepting new requests and closes all processes in the pool.
 func (p *PluginPool) Close(ctx context.Context) error {
-	if !p.shutdown() {
-		return nil
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	logs.Infof("plugin %s process pool is closing", p.pluginName)
 
-	done := make(chan struct{})
-	go func() {
-		p.wg.Wait()
-		close(done)
-	}()
+	done := p.beginClose()
 
 	select {
 	case <-done:
+		p.poolLock.Lock()
+		for id, proc := range p.procs {
+			if proc.exited() {
+				delete(p.procs, id)
+			}
+		}
+		remaining := len(p.procs)
+		p.poolLock.Unlock()
+		if remaining > 0 {
+			return fmt.Errorf("close plugin %s process pool incomplete, %d processes did not confirm exit",
+				p.pluginName, remaining)
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (p *PluginPool) shutdown() bool {
+func (p *PluginPool) isClosed() bool {
+	p.poolLock.Lock()
+	defer p.poolLock.Unlock()
+	return p.closed
+}
+
+func (p *PluginPool) beginClose() <-chan struct{} {
 	p.poolLock.Lock()
 	defer p.poolLock.Unlock()
 
 	if p.closed {
-		return false
+		return p.closeDone
 	}
 	p.closed = true
+	p.closeDone = make(chan struct{})
+	logs.Infof("plugin %s process pool is closing", p.pluginName)
 	if p.cancel != nil {
 		p.cancel()
 	}
 
 	for _, proc := range p.procs {
-		switch proc.state {
-		case stateRunning:
+		p.finishPrepareLocked(proc, ErrPoolClosed)
+		if proc.state == stateRunning {
 			p.closeProcessLocked(proc)
-		case stateStarting, stateConfiguring:
-			p.finishPrepareLocked(proc, ErrPoolClosed)
 		}
 	}
-	return true
+
+	done := p.closeDone
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+	return done
 }

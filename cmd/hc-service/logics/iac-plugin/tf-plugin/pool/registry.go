@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	pluginschema "hcm/cmd/hc-service/logics/iac-plugin/schema"
 	"hcm/cmd/hc-service/logics/iac-plugin/tf-plugin/discovery"
 	"hcm/pkg/api/core"
 	coreplugin "hcm/pkg/api/core/plugin"
@@ -37,13 +38,15 @@ import (
 	"hcm/pkg/kit"
 	"hcm/pkg/logs"
 	"hcm/pkg/metrics"
+	cvt "hcm/pkg/tools/converter"
 )
 
 // PluginRegistryOptions defines options for creating a PluginRegistry.
 type PluginRegistryOptions struct {
-	Pool          PoolConfig
-	Overrides     map[string]PoolOverride
-	CheckInterval time.Duration
+	Pool              PoolConfig
+	Overrides         map[string]PoolOverride
+	CheckInterval     time.Duration
+	MaxTotalProcesses int
 }
 
 func (o PluginRegistryOptions) poolConfig(pluginName string) PoolConfig {
@@ -53,11 +56,44 @@ func (o PluginRegistryOptions) poolConfig(pluginName string) PoolConfig {
 	return o.Pool
 }
 
+func (o *PluginRegistryOptions) applyDefaultsAndValidate(entries map[string]discovery.PluginEntry) error {
+	if o.CheckInterval <= 0 {
+		return errors.New("registry check interval should be greater than 0")
+	}
+	if o.MaxTotalProcesses <= 0 {
+		return errors.New("maxTotalProcesses should be greater than 0")
+	}
+
+	o.Pool.trySetDefault()
+	if err := o.Pool.Validate(); err != nil {
+		return fmt.Errorf("invalid pool config: %w", err)
+	}
+	for name := range o.Overrides {
+		cfg := o.poolConfig(name)
+		cfg.trySetDefault()
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid pool config of plugin %s: %w", name, err)
+		}
+	}
+
+	remaining := o.MaxTotalProcesses
+	for name := range entries {
+		maxProcesses := o.poolConfig(name).MaxProcesses
+		if maxProcesses > remaining {
+			return fmt.Errorf("sum of local plugin pool capacities exceeds maxTotalProcesses %d",
+				o.MaxTotalProcesses)
+		}
+		remaining -= maxProcesses
+	}
+	return nil
+}
+
 // PluginRegistry manages process pools for all enabled local Terraform plugins on this replica.
 type PluginRegistry struct {
-	dataCli *dsset.Client
-	entries map[string]discovery.PluginEntry
-	opts    PluginRegistryOptions
+	dataCli   *dsset.Client
+	schemaMgr *pluginschema.SchemaManager
+	entries   map[string]discovery.PluginEntry
+	opts      PluginRegistryOptions
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -69,50 +105,43 @@ type PluginRegistry struct {
 }
 
 // NewPluginRegistry validates pool options and creates a PluginRegistry.
-func NewPluginRegistry(dataCli *dsset.Client, entries map[string]discovery.PluginEntry,
-	opts PluginRegistryOptions) (*PluginRegistry, error) {
+func NewPluginRegistry(dataCli *dsset.Client, schemaMgr *pluginschema.SchemaManager,
+	entries map[string]discovery.PluginEntry, opts PluginRegistryOptions) (*PluginRegistry, error) {
 
 	if dataCli == nil {
 		return nil, errors.New("data service client should not be nil")
 	}
-	if opts.CheckInterval <= 0 {
-		return nil, errors.New("registry check interval should be greater than 0")
+	if schemaMgr == nil {
+		return nil, errors.New("schema manager should not be nil")
 	}
-
-	opts.Pool.trySetDefault()
-	if err := opts.Pool.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pool config: %w", err)
-	}
-	for name := range opts.Overrides {
-		cfg := opts.poolConfig(name)
-		cfg.trySetDefault()
-		if err := cfg.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid pool config of plugin %s: %w", name, err)
-		}
+	if err := opts.applyDefaultsAndValidate(entries); err != nil {
+		return nil, err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	return &PluginRegistry{
-		dataCli: dataCli,
-		entries: entries,
-		opts:    opts,
-		ctx:     ctx,
-		cancel:  cancel,
-		pools:   make(map[string]*PluginPool),
+		dataCli:   dataCli,
+		schemaMgr: schemaMgr,
+		entries:   entries,
+		opts:      opts,
+		ctx:       ctx,
+		cancel:    cancel,
+		pools:     make(map[string]*PluginPool),
 	}, nil
 }
 
-// StartRefresh starts the background loop that creates or closes pools based on enabled plugins.
-func (r *PluginRegistry) StartRefresh() {
+// StartSync runs an initial sync and starts the background loop that creates or closes pools based on enabled plugins.
+func (r *PluginRegistry) StartSync() {
+	r.syncOnce()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
 	if r.closed {
 		return
 	}
 
 	r.wg.Add(1)
-	go r.refreshLoop()
+	go r.syncLoop()
 }
 
 // GetPool returns the process pool for pluginName, or ErrPluginNotEnabled if unavailable.
@@ -121,13 +150,13 @@ func (r *PluginRegistry) GetPool(pluginName string) (*PluginPool, error) {
 	defer r.mu.RUnlock()
 
 	p, ok := r.pools[pluginName]
-	if !ok {
+	if !ok || p.isClosed() {
 		return nil, ErrPluginNotEnabled
 	}
 	return p, nil
 }
 
-// Close stops background refresh and closes all pools.
+// Close stops background sync and closes all pools.
 func (r *PluginRegistry) Close(ctx context.Context) error {
 	r.mu.Lock()
 	if r.closed {
@@ -142,21 +171,27 @@ func (r *PluginRegistry) Close(ctx context.Context) error {
 	r.cancel()
 	r.wg.Wait()
 
-	return closePools(ctx, pools)
+	return r.closePools(ctx, pools)
 }
 
 func (r *PluginRegistry) stats() map[string]metrics.PluginPoolStats {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	stats := make(map[string]metrics.PluginPoolStats, len(r.pools))
+	pools := make(map[string]*PluginPool, len(r.pools))
 	for name, p := range r.pools {
+		if !p.isClosed() {
+			pools[name] = p
+		}
+	}
+	r.mu.RUnlock()
+
+	stats := make(map[string]metrics.PluginPoolStats, len(pools))
+	for name, p := range pools {
 		stats[name] = p.stats()
 	}
 	return stats
 }
 
-func (r *PluginRegistry) refreshLoop() {
+func (r *PluginRegistry) syncLoop() {
 	defer r.wg.Done()
 
 	if unregister, err := metrics.RegisterPluginPoolStats(r.stats); err != nil {
@@ -164,8 +199,6 @@ func (r *PluginRegistry) refreshLoop() {
 	} else {
 		defer unregister()
 	}
-
-	r.refreshOnce()
 
 	ticker := time.NewTicker(r.opts.CheckInterval)
 	defer ticker.Stop()
@@ -175,12 +208,12 @@ func (r *PluginRegistry) refreshLoop() {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
-			r.refreshOnce()
+			r.syncOnce()
 		}
 	}
 }
 
-func (r *PluginRegistry) refreshOnce() {
+func (r *PluginRegistry) syncOnce() {
 	if len(r.entries) == 0 {
 		return
 	}
@@ -188,37 +221,46 @@ func (r *PluginRegistry) refreshOnce() {
 	kt := core.NewBackendKit()
 	kt.Ctx = r.ctx
 
-	names := make([]string, 0, len(r.entries))
-	for name := range r.entries {
-		names = append(names, name)
-	}
-
 	expr := tools.ExpressionAnd(
 		tools.RuleEqual("protocol", enumor.IaCPluginProtocolTFProvider),
-		tools.RuleIn("plugin_name", names),
+		tools.RuleIn("plugin_name", cvt.MapKeyToSlice(r.entries)),
 	)
 	records, err := r.dataCli.Global.IaCPlugin.ListAll(kt, expr, nil)
 	if err != nil {
-		logs.Warnf("list tf plugins failed, skip pool refresh this round, err: %v, rid: %s", err, kt.Rid)
+		logs.Warnf("list tf plugins failed, skip pool sync this round, err: %v, rid: %s", err, kt.Rid)
 		return
 	}
 
-	enabled, err := enabledPlugins(records)
+	enabled, err := collectEnabledPlugins(records)
 	if err != nil {
-		logs.Warnf("find enabled tf plugins failed, skip pool refresh this round, err: %v, rid: %s", err, kt.Rid)
+		logs.Warnf("find enabled tf plugins failed, skip pool sync this round, err: %v, rid: %s", err, kt.Rid)
 		return
 	}
 
-	if err = r.refreshPools(kt, enabled); err != nil {
+	if err = r.syncPools(kt, enabled); err != nil {
 		logs.Errorf("close pools failed, err: %v, rid: %s", err, kt.Rid)
 	}
 }
 
-func (r *PluginRegistry) refreshPools(kt *kit.Kit, enabled map[string]bool) error {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+func (r *PluginRegistry) syncPools(kt *kit.Kit, enabled map[string]bool) error {
+	r.createEnabledPools(kt, enabled)
+
+	toClose := r.collectPoolsToClose(enabled)
+	if len(toClose) == 0 {
 		return nil
+	}
+
+	closeCtx, cancel := context.WithTimeout(r.ctx, constant.TFPluginPoolCloseTimeout)
+	defer cancel()
+	return r.closePools(closeCtx, toClose)
+}
+
+func (r *PluginRegistry) createEnabledPools(kt *kit.Kit, enabled map[string]bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closed {
+		return
 	}
 
 	for _, entry := range r.entries {
@@ -230,6 +272,7 @@ func (r *PluginRegistry) refreshPools(kt *kit.Kit, enabled map[string]bool) erro
 			PluginVersion: entry.PluginVersion,
 			ExecPath:      entry.ExecPath,
 			Config:        r.opts.poolConfig(entry.PluginName),
+			SchemaManager: r.schemaMgr,
 		})
 		if err != nil {
 			logs.Errorf("create pool of plugin %s failed, err: %v, rid: %s", entry.PluginName, err, kt.Rid)
@@ -239,36 +282,57 @@ func (r *PluginRegistry) refreshPools(kt *kit.Kit, enabled map[string]bool) erro
 		r.pools[entry.PluginName] = p
 		logs.Infof("created process pool of plugin %s@%s, rid: %s", entry.PluginName, entry.PluginVersion, kt.Rid)
 	}
+}
 
-	toClose := make(map[string]*PluginPool)
-	for name, p := range r.pools {
-		if !enabled[name] {
-			toClose[name] = p
-			delete(r.pools, name)
-		}
-	}
-	r.mu.Unlock()
+func (r *PluginRegistry) collectPoolsToClose(enabled map[string]bool) map[string]*PluginPool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-	if len(toClose) == 0 {
+	if r.closed {
 		return nil
 	}
 
-	closeCtx, cancel := context.WithTimeout(r.ctx, constant.TFPluginRemovedPoolCloseTimeout)
-	defer cancel()
-	return closePools(closeCtx, toClose)
-}
-
-func closePools(ctx context.Context, pools map[string]*PluginPool) error {
-	var errs []error
-	for name, p := range pools {
-		if err := p.Close(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("close pool of plugin %s: %w", name, err))
+	toClose := make(map[string]*PluginPool)
+	for name, p := range r.pools {
+		if !enabled[name] || p.isClosed() {
+			toClose[name] = p
 		}
 	}
+	return toClose
+}
+
+func (r *PluginRegistry) closePools(ctx context.Context, pools map[string]*PluginPool) error {
+	if len(pools) == 0 {
+		return nil
+	}
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	for name, p := range pools {
+		wg.Add(1)
+		go func(name string, p *PluginPool) {
+			defer wg.Done()
+			if err := p.Close(ctx); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("close pool of plugin %s: %w", name, err))
+				mu.Unlock()
+				return
+			}
+			r.mu.Lock()
+			if r.pools[name] == p {
+				delete(r.pools, name)
+			}
+			r.mu.Unlock()
+		}(name, p)
+	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
-func enabledPlugins(records []coreplugin.IaCPlugin) (map[string]bool, error) {
+func collectEnabledPlugins(records []coreplugin.IaCPlugin) (map[string]bool, error) {
 	completed := make(map[string][]coreplugin.IaCPlugin)
 	for _, rec := range records {
 		if rec.Protocol != enumor.IaCPluginProtocolTFProvider {

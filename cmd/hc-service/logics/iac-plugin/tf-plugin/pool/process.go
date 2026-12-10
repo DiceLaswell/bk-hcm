@@ -35,50 +35,75 @@ const (
 	stateClosing     procState = "closing"
 )
 
-// binding holds the plugin instance identity and provider configuration bound to a process.
-type binding struct {
-	config     map[string]any
-	identity   string
-	configHash string
-	key        string
-	boundAt    time.Time
-}
+type drainMode uint8
 
-func (b *binding) logKey() string {
-	if b == nil {
-		return "-"
-	}
-	return b.identity
-}
-
-func (b *binding) valid(now time.Time, maxAge time.Duration) bool {
-	return b != nil && !b.boundAt.IsZero() && now.Before(b.boundAt.Add(maxAge))
-}
+const (
+	drainNone drainMode = iota
+	drainUnbind
+	drainRebuild
+)
 
 // prepare signals completion of a process start/configure operation.
 type prepare struct {
-	done     chan struct{}
-	err      error
-	deadline time.Time
+	done           chan struct{}
+	err            error
+	deadline       time.Time
+	provInsKey     string
+	providerInsID  string
+	provCfgKey     string
+	providerConfig map[string]any
 }
 
-func newPrepare(deadline time.Time) *prepare {
-	return &prepare{done: make(chan struct{}), deadline: deadline}
+func newPrepare(deadline time.Time, req AcquireRequest) *prepare {
+	return &prepare{
+		done:           make(chan struct{}),
+		deadline:       deadline,
+		provInsKey:     req.ProviderInsKey,
+		providerInsID:  req.ProviderInsID,
+		provCfgKey:     req.ProviderConfigKey,
+		providerConfig: req.Config,
+	}
 }
 
 // pluginProcess represents a managed plugin process in the pool, guarded by poolLock.
 type pluginProcess struct {
-	id        uint64
-	state     procState
-	binding   *binding
+	id    uint64
+	state procState
+	// 绑定实例在首次配置成功后写入，即使清空当前配置也不变。实例 ID 只用于排查。
+	provInsKey    string
+	providerInsID string
+	provCfgKey    string
+
 	inflight  int
-	draining  bool
+	drain     drainMode
 	prep      *prepare
+	createdAt time.Time
 	idleSince time.Time
 	manager   *tfruntime.ProcessManager
 	exec      executor.Executor
 }
 
+func (proc *pluginProcess) Reusable(configKey string, maxLeases int) bool {
+	return proc.state == stateRunning && proc.drain == drainNone && proc.inflight < maxLeases &&
+		proc.provCfgKey == configKey
+}
+
 func (proc *pluginProcess) idle() bool {
-	return proc.state == stateRunning && proc.inflight == 0 && !proc.draining
+	return proc.state == stateRunning && proc.inflight == 0 && proc.drain == drainNone
+}
+
+func (proc *pluginProcess) unbound() bool {
+	return proc.provInsKey == "" && proc.prep == nil && proc.drain == drainNone &&
+		(proc.state == stateStarting || proc.state == stateRunning)
+}
+
+func (proc *pluginProcess) exited() bool {
+	return proc.manager != nil && proc.manager.Exited()
+}
+
+func (proc *pluginProcess) pid() int {
+	if proc.manager == nil {
+		return 0
+	}
+	return proc.manager.PID()
 }
