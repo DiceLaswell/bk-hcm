@@ -98,8 +98,8 @@ func (d *IacPluginInstanceDao) BatchCreateWithTx(kt *kit.Kit, tx *sqlx.Tx,
 func (d *IacPluginInstanceDao) UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.Expression,
 	model *tableplugin.IacPluginInstanceTable) error {
 
-	if filterExpr == nil {
-		return errf.New(errf.InvalidParameter, "filter expr is nil")
+	if filterExpr.IsEmpty() {
+		return errf.New(errf.InvalidParameter, "filter expr is empty")
 	}
 	if model == nil {
 		return errf.New(errf.InvalidParameter, "iac plugin instance update model is nil")
@@ -193,7 +193,7 @@ func (d *IacPluginInstanceDao) List(kt *kit.Kit, opt *types.ListOption) (*types.
 
 // DeleteWithTx 在事务中按过滤条件删除 iac_plugin_instance 记录。
 func (d *IacPluginInstanceDao) DeleteWithTx(kt *kit.Kit, tx *sqlx.Tx, expr *filter.Expression) error {
-	if expr == nil {
+	if expr.IsEmpty() {
 		return errf.New(errf.InvalidParameter, "filter expr is required")
 	}
 

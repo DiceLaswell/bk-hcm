@@ -163,7 +163,7 @@ func highestPluginVersion(versions []string) (string, error) {
 	return highest, nil
 }
 
-// findExecutable 返回架构目录下唯一的文件。不要求文件名符合模板；缺失或不唯一都是错误。
+// findExecutable 返回架构目录下唯一的可执行普通文件。不要求文件名符合模板；缺失、不唯一或不可执行都是错误。
 func findExecutable(archDir string) (string, error) {
 	entries, err := os.ReadDir(archDir)
 	if err != nil {
@@ -182,7 +182,19 @@ func findExecutable(archDir string) (string, error) {
 			archDir, entries[0].Name())
 	}
 
-	return filepath.Join(archDir, entries[0].Name()), nil
+	execPath := filepath.Join(archDir, entries[0].Name())
+	info, err := os.Stat(execPath)
+	if err != nil {
+		return "", fmt.Errorf("stat %s failed, err: %w", execPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("architecture directory %s entry %s is not a regular file", archDir, entries[0].Name())
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return "", fmt.Errorf("plugin file %s is not executable", execPath)
+	}
+
+	return execPath, nil
 }
 
 // fileSHA256 流式计算文件的 sha256，不会把整个文件读进内存（插件可达数百 MB）。

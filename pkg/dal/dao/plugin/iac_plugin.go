@@ -118,8 +118,8 @@ func (d *Dao) BatchCreateWithTx(kt *kit.Kit, tx *sqlx.Tx, models []tableplugin.I
 func (d *Dao) UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.Expression,
 	model *tableplugin.IaCPluginTable) (int64, error) {
 
-	if filterExpr == nil {
-		return 0, errf.New(errf.InvalidParameter, "filter expr is nil")
+	if filterExpr.IsEmpty() {
+		return 0, errf.New(errf.InvalidParameter, "filter expr is empty")
 	}
 	if model == nil {
 		return 0, errf.New(errf.InvalidParameter, "iac plugin update model is nil")
@@ -153,7 +153,7 @@ func (d *Dao) UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.Expressi
 
 // DeleteWithTx 在事务中按过滤条件删除 iac_plugin 记录。
 func (d *Dao) DeleteWithTx(kt *kit.Kit, tx *sqlx.Tx, expr *filter.Expression) error {
-	if expr == nil {
+	if expr.IsEmpty() {
 		return errf.New(errf.InvalidParameter, "filter expr is required")
 	}
 

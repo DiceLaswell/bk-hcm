@@ -232,9 +232,69 @@ func TestPluginPoolRuntimeSchemas(t *testing.T) {
 	assert.Nil(t, exec)
 }
 
-// TestAdaptRuntimeSchemasRoundTrip 验证 tfplugin5 -> tfjson(JSON 落库格式) -> adaptRuntimeSchemas 的完整往返，
-// 确保所有属性类型与 5 种嵌套块经适配后产出的 msgpack 字节与原始 tfplugin5.Schema 完全一致。
-func TestAdaptRuntimeSchemasRoundTrip(t *testing.T) {
+// 模拟注册落库后的 JSON 载荷（含 unrelated dynamic 资源和空 block 嵌套块）。
+const roundTripSchemaJSON = `{
+	"provider": {
+		"version": 1,
+		"block": {
+			"attributes": {
+				"secret_id": {"type": "string", "required": true, "sensitive": true},
+				"timeout": {"type": "number", "optional": true},
+				"debug": {"type": "bool", "optional": true}
+			}
+		}
+	},
+	"resource_schemas": {
+		"tcloud_complex": {
+			"version": 2,
+			"block": {
+				"attributes": {
+					"name": {"type": "string", "required": true},
+					"count": {"type": "number", "optional": true},
+					"enabled": {"type": "bool", "optional": true},
+					"zones": {"type": ["list", "string"], "optional": true},
+					"ports": {"type": ["set", "number"], "optional": true},
+					"tags": {"type": ["map", "string"], "optional": true},
+					"meta": {"type": ["object", {"env": "string", "tier": "number"}], "optional": true},
+					"pair": {"type": ["tuple", ["string", "bool"]], "optional": true},
+					"rules": {"type": ["list", ["object", {"cidr": "string", "labels": ["map", "string"]}]], "optional": true}
+				},
+				"block_types": {
+					"single_cfg": {
+						"nesting_mode": "single",
+						"min_items": 1,
+						"max_items": 1,
+						"block": {
+							"attributes": {"id": {"type": "string", "required": true}},
+							"block_types": {
+								"inner": {
+									"nesting_mode": "list",
+									"block": {"attributes": {"key": {"type": "string", "optional": true}}}
+								}
+							}
+						}
+					},
+					"list_cfg": {"nesting_mode": "list", "block": {"attributes": {"v": {"type": "string"}}}},
+					"set_cfg": {"nesting_mode": "set", "block": {"attributes": {"v": {"type": "string"}}}},
+					"map_cfg": {"nesting_mode": "map", "block": {"attributes": {"v": {"type": "string"}}}},
+					"group_cfg": {"nesting_mode": "group", "block": {"attributes": {"v": {"type": "string"}}}},
+					"empty_nested": {"nesting_mode": "single"}
+				}
+			}
+		},
+		"tcloud_dynamic": {
+			"version": 0,
+			"block": {
+				"attributes": {"raw": {"type": "dynamic", "optional": true}}
+			}
+		}
+	}
+}`
+
+func roundTripOrigSchemas() (*tfplugin5.Schema, *tfplugin5.Schema) {
+	strValBlock := &tfplugin5.Schema_Block{
+		Attributes: []*tfplugin5.Schema_Attribute{{Name: "v", Type: []byte(`"string"`)}},
+	}
 	origProvider := &tfplugin5.Schema{
 		Version: 1,
 		Block: &tfplugin5.Schema_Block{
@@ -269,117 +329,35 @@ func TestAdaptRuntimeSchemasRoundTrip(t *testing.T) {
 						Attributes: []*tfplugin5.Schema_Attribute{
 							{Name: "id", Type: []byte(`"string"`), Required: true},
 						},
-						BlockTypes: []*tfplugin5.Schema_NestedBlock{
-							{
-								TypeName: "inner",
-								Nesting:  tfplugin5.Schema_NestedBlock_LIST,
-								Block: &tfplugin5.Schema_Block{
-									Attributes: []*tfplugin5.Schema_Attribute{
-										{Name: "key", Type: []byte(`"string"`), Optional: true},
-									},
+						BlockTypes: []*tfplugin5.Schema_NestedBlock{{
+							TypeName: "inner",
+							Nesting:  tfplugin5.Schema_NestedBlock_LIST,
+							Block: &tfplugin5.Schema_Block{
+								Attributes: []*tfplugin5.Schema_Attribute{
+									{Name: "key", Type: []byte(`"string"`), Optional: true},
 								},
 							},
-						},
+						}},
 					},
 				},
-				{
-					TypeName: "list_cfg",
-					Nesting:  tfplugin5.Schema_NestedBlock_LIST,
-					Block: &tfplugin5.Schema_Block{
-						Attributes: []*tfplugin5.Schema_Attribute{{Name: "v", Type: []byte(`"string"`)}},
-					},
-				},
-				{
-					TypeName: "set_cfg",
-					Nesting:  tfplugin5.Schema_NestedBlock_SET,
-					Block: &tfplugin5.Schema_Block{
-						Attributes: []*tfplugin5.Schema_Attribute{{Name: "v", Type: []byte(`"string"`)}},
-					},
-				},
-				{
-					TypeName: "map_cfg",
-					Nesting:  tfplugin5.Schema_NestedBlock_MAP,
-					Block: &tfplugin5.Schema_Block{
-						Attributes: []*tfplugin5.Schema_Attribute{{Name: "v", Type: []byte(`"string"`)}},
-					},
-				},
-				{
-					TypeName: "group_cfg",
-					Nesting:  tfplugin5.Schema_NestedBlock_GROUP,
-					Block: &tfplugin5.Schema_Block{
-						Attributes: []*tfplugin5.Schema_Attribute{{Name: "v", Type: []byte(`"string"`)}},
-					},
-				},
-				{
-					TypeName: "empty_nested",
-					Nesting:  tfplugin5.Schema_NestedBlock_SINGLE,
-					Block:    &tfplugin5.Schema_Block{},
-				},
+				{TypeName: "list_cfg", Nesting: tfplugin5.Schema_NestedBlock_LIST, Block: strValBlock},
+				{TypeName: "set_cfg", Nesting: tfplugin5.Schema_NestedBlock_SET, Block: strValBlock},
+				{TypeName: "map_cfg", Nesting: tfplugin5.Schema_NestedBlock_MAP, Block: strValBlock},
+				{TypeName: "group_cfg", Nesting: tfplugin5.Schema_NestedBlock_GROUP, Block: strValBlock},
+				{TypeName: "empty_nested", Nesting: tfplugin5.Schema_NestedBlock_SINGLE, Block: &tfplugin5.Schema_Block{}},
 			},
 		},
 	}
+	return origProvider, origResource
+}
 
-	// 模拟注册落库后的 JSON 载荷（含 unrelated dynamic 资源和空 block 嵌套块）。
-	rawJSON := `{
-		"provider": {
-			"version": 1,
-			"block": {
-				"attributes": {
-					"secret_id": {"type": "string", "required": true, "sensitive": true},
-					"timeout": {"type": "number", "optional": true},
-					"debug": {"type": "bool", "optional": true}
-				}
-			}
-		},
-		"resource_schemas": {
-			"tcloud_complex": {
-				"version": 2,
-				"block": {
-					"attributes": {
-						"name": {"type": "string", "required": true},
-						"count": {"type": "number", "optional": true},
-						"enabled": {"type": "bool", "optional": true},
-						"zones": {"type": ["list", "string"], "optional": true},
-						"ports": {"type": ["set", "number"], "optional": true},
-						"tags": {"type": ["map", "string"], "optional": true},
-						"meta": {"type": ["object", {"env": "string", "tier": "number"}], "optional": true},
-						"pair": {"type": ["tuple", ["string", "bool"]], "optional": true},
-						"rules": {"type": ["list", ["object", {"cidr": "string", "labels": ["map", "string"]}]], "optional": true}
-					},
-					"block_types": {
-						"single_cfg": {
-							"nesting_mode": "single",
-							"min_items": 1,
-							"max_items": 1,
-							"block": {
-								"attributes": {"id": {"type": "string", "required": true}},
-								"block_types": {
-									"inner": {
-										"nesting_mode": "list",
-										"block": {"attributes": {"key": {"type": "string", "optional": true}}}
-									}
-								}
-							}
-						},
-						"list_cfg": {"nesting_mode": "list", "block": {"attributes": {"v": {"type": "string"}}}},
-						"set_cfg": {"nesting_mode": "set", "block": {"attributes": {"v": {"type": "string"}}}},
-						"map_cfg": {"nesting_mode": "map", "block": {"attributes": {"v": {"type": "string"}}}},
-						"group_cfg": {"nesting_mode": "group", "block": {"attributes": {"v": {"type": "string"}}}},
-						"empty_nested": {"nesting_mode": "single"}
-					}
-				}
-			},
-			"tcloud_dynamic": {
-				"version": 0,
-				"block": {
-					"attributes": {"raw": {"type": "dynamic", "optional": true}}
-				}
-			}
-		}
-	}`
+// TestAdaptRuntimeSchemasRoundTrip 验证 tfplugin5 -> tfjson(JSON 落库格式) -> adaptRuntimeSchemas 的完整往返，
+// 确保所有属性类型与 5 种嵌套块经适配后产出的 msgpack 字节与原始 tfplugin5.Schema 完全一致。
+func TestAdaptRuntimeSchemasRoundTrip(t *testing.T) {
+	origProvider, origResource := roundTripOrigSchemas()
 
 	var detail coreplugin.SchemaDetail
-	require.NoError(t, json.Unmarshal([]byte(rawJSON), &detail))
+	require.NoError(t, json.Unmarshal([]byte(roundTripSchemaJSON), &detail))
 
 	adapted, err := adaptRuntimeSchemas(&coreplugin.PluginSchema{
 		Plugin:       coreplugin.PluginInfo{Name: "tcloud", Version: "1.0.0"},

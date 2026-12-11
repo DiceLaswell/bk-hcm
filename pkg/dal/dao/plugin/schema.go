@@ -97,8 +97,8 @@ func (d *IacPluginSchemaDao) BatchCreateWithTx(kt *kit.Kit, tx *sqlx.Tx,
 func (d *IacPluginSchemaDao) UpdateWithTx(kt *kit.Kit, tx *sqlx.Tx, filterExpr *filter.Expression,
 	model *tableplugin.IacPluginSchemaTable) error {
 
-	if filterExpr == nil {
-		return errf.New(errf.InvalidParameter, "filter expr is nil")
+	if filterExpr.IsEmpty() {
+		return errf.New(errf.InvalidParameter, "filter expr is empty")
 	}
 	if model == nil {
 		return errf.New(errf.InvalidParameter, "iac plugin schema update model is nil")
@@ -185,7 +185,7 @@ func (d *IacPluginSchemaDao) List(kt *kit.Kit, opt *types.ListOption) (*types.Li
 
 // DeleteWithTx 在事务中按过滤条件删除 iac_plugin_schema 记录。
 func (d *IacPluginSchemaDao) DeleteWithTx(kt *kit.Kit, tx *sqlx.Tx, expr *filter.Expression) error {
-	if expr == nil {
+	if expr.IsEmpty() {
 		return errf.New(errf.InvalidParameter, "filter expr is required")
 	}
 

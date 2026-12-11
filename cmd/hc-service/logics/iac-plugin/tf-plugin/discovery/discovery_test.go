@@ -101,6 +101,37 @@ func TestScanInvalid(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"non-executable file in arch dir", func(r string) {
+			dir := filepath.Join(r, "tc", "1.0.0", LocalArch())
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "bin"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink to directory in arch dir", func(r string) {
+			dir := filepath.Join(r, "tc", "1.0.0", LocalArch())
+			target := filepath.Join(r, "target-dir")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, filepath.Join(dir, "bin")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"broken symlink in arch dir", func(r string) {
+			dir := filepath.Join(r, "tc", "1.0.0", LocalArch())
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(r, "nonexistent"), filepath.Join(dir, "bin")); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"empty root", func(r string) {}},
 		{"root with only a file", func(r string) {
 			if err := os.WriteFile(filepath.Join(r, "README"), []byte("x"), 0o644); err != nil {
