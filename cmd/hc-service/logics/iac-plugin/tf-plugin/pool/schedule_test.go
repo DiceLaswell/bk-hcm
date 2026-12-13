@@ -383,7 +383,7 @@ func TestPickDrain(t *testing.T) {
 				p.cfg.DrainRatio = constant.DefaultTFPluginPoolDrainRatio
 			}
 
-			proc := p.pickDrain(testNow)
+			proc := p.pickDrain(testNow, "")
 			if c.wantProc == 0 {
 				assert.Nil(t, proc)
 				return
@@ -399,7 +399,7 @@ func TestReleaseFinishesDrain(t *testing.T) {
 	p := pickPool(t, 1, 3, procSpec{id: 1, state: stateRunning, key: "A", inflight: 2})
 	proc := p.procs[1]
 	p.cfg.DrainRatio = constant.DefaultTFPluginPoolDrainRatio
-	p.triggerDrainLocked(testInsKey)
+	p.triggerDrainLocked(testInsKey, "B")
 
 	first := &Lease{pool: p, procID: 1, acquiredAt: testNow}
 	second := &Lease{pool: p, procID: 1, acquiredAt: testNow}
@@ -433,7 +433,7 @@ func TestReleaseRebuildsAfterExit(t *testing.T) {
 			t.Cleanup(p.wg.Wait)
 			old := p.procs[1]
 			old.manager = tfruntime.NewProcessManager("test", "", nil, "", "")
-			p.triggerDrainLocked("other")
+			p.triggerDrainLocked("other", "B")
 			l := Lease{pool: p, procID: 1, acquiredAt: testNow}
 			l.Release()
 			p.wg.Wait()

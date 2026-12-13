@@ -73,7 +73,7 @@ func (p *PluginPool) buildSnapshotLocked(now time.Time) coreplugin.PoolSnapshot 
 		s.Identities = nil
 	}
 
-	s.Drainable = p.pickDrain(now) != nil
+	s.Drainable = p.pickDrain(now, "") != nil
 	return s
 }
 

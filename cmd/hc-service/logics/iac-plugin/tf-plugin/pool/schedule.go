@@ -132,22 +132,25 @@ func (p *PluginPool) newLeaseLocked(proc *pluginProcess) *Lease {
 }
 
 // triggerDrainLocked 标记腾位模式：在途归零后，同实例只清配置，跨实例关闭并重建。
-func (p *PluginPool) triggerDrainLocked(insKey string) {
-	proc := p.pickDrain(p.now())
-	if proc != nil {
-		if proc.provInsKey == insKey {
-			proc.drain = drainUnbind
-		} else {
-			proc.drain = drainRebuild
-		}
-		logs.Infof("plugin %s process %d starts draining, identity: %s, inflight: %d", p.pluginName, proc.id,
-			proc.providerInsID, proc.inflight)
+// 同配置进程只是租约暂时打满，腾掉它不能给别的身份让位，所以不选。
+func (p *PluginPool) triggerDrainLocked(insKey, configKey string) {
+	proc := p.pickDrain(p.now(), configKey)
+	if proc == nil {
+		return
 	}
+	if proc.provInsKey == insKey {
+		proc.drain = drainUnbind
+	} else {
+		proc.drain = drainRebuild
+	}
+	logs.Infof("plugin %s process %d starts draining, identity: %s, inflight: %d", p.pluginName, proc.id,
+		proc.providerInsID, proc.inflight)
 	metrics.IncPluginPoolDrain(p.pluginName)
 }
 
 // pickDrain 优先选在途最少的进程；正在关闭的腾位进程仍占名额。
-func (p *PluginPool) pickDrain(now time.Time) *pluginProcess {
+// configKey 非空时跳过该配置，避免同身份打满后把正在服务的进程标成腾位。
+func (p *PluginPool) pickDrain(now time.Time, configKey string) *pluginProcess {
 	remaining := p.cfg.drainLimit(len(p.procs))
 	if remaining == 0 {
 		return nil
@@ -160,6 +163,9 @@ func (p *PluginPool) pickDrain(now time.Time) *pluginProcess {
 			if remaining == 0 {
 				return nil
 			}
+			continue
+		}
+		if configKey != "" && proc.provCfgKey == configKey {
 			continue
 		}
 		if proc.state != stateRunning || proc.inflight == 0 || now.Sub(proc.createdAt) < p.cfg.MinProcessAge {

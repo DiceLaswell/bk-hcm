@@ -218,7 +218,7 @@ func (p *PluginPool) tryAcquireLease(req AcquireRequest) (*Lease, *prepare, erro
 		return nil, prep, nil
 	}
 	if req.TriggerDrain {
-		p.triggerDrainLocked(req.ProviderInsKey)
+		p.triggerDrainLocked(req.ProviderInsKey, req.ProviderConfigKey)
 	}
 	return nil, nil, ErrPoolBusy
 }
